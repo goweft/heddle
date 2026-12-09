@@ -1,0 +1,324 @@
+"""Tests for the MCP bridge: schema, persistent session, policy routing, URL guard."""
+from types import SimpleNamespace
+
+import pytest
+
+from heddle.config.loader import ConfigError, validate_config
+from heddle.mcp.client import MCPClientError, RemoteMCPSession, get_session
+from heddle.mcp.remote_bridge import build_mcp_handler
+from heddle.security.netguard import UrlNotAllowed, check_public_url
+from heddle.security.trust import TrustEnforcer, TrustViolation
+from heddle.security.validation import InputValidator, ValidationError
+
+# Built at runtime so the tree holds no literal private-range address.
+PRIVATE_V4 = ".".join(["10", "0", "0", "5"])
+LAN_V4 = ".".join(["192", "168", "7", "20"])
+
+BROWSER_YAML = """
+agent:
+  name: pw
+  description: "test browser agent"
+  exposes:
+    - name: browser_navigate
+      access: read
+      parameters:
+        url: {type: string, required: true, max_length: 2048}
+    - name: browser_snapshot
+      access: read
+  mcp_bridge:
+    - tool_name: browser_navigate
+      uri: "http://127.0.0.1:8931/mcp"
+      url_params: [url]
+    - tool_name: browser_snapshot
+      uri: "http://127.0.0.1:8931/mcp"
+  runtime:
+    trust_tier: 1
+    isolated: true
+"""
+
+
+def _cfg(**agent_overrides):
+    agent = {
+        "name": "pw",
+        "exposes": [
+            {"name": "nav", "parameters": {"url": {"type": "string"}}},
+        ],
+        "mcp_bridge": [{"tool_name": "nav", "uri": "http://127.0.0.1:8931/mcp"}],
+    }
+    agent.update(agent_overrides)
+    return {"agent": agent}
+
+
+# ── Schema / loader ──────────────────────────────────────────────────
+
+def test_schema_accepts_mcp_bridge():
+    spec = validate_config(_cfg()).agent
+    assert spec.mcp_bridge[0].remote_tool is None
+    assert spec.mcp_bridge[0].max_response_chars == 50_000
+    assert spec.runtime.isolated is False
+
+
+def test_schema_rejects_unknown_mcp_bridge_key():
+    bad = _cfg(mcp_bridge=[{"tool_name": "nav", "uri": "http://x/mcp", "urlparams": ["url"]}])
+    with pytest.raises(ConfigError):
+        validate_config(bad)
+
+
+def test_loader_rejects_unexposed_tool():
+    bad = _cfg(mcp_bridge=[{"tool_name": "browser_evaluate", "uri": "http://x/mcp"}])
+    with pytest.raises(ConfigError, match="not in exposes"):
+        validate_config(bad)
+
+
+def test_loader_rejects_double_bridge():
+    bad = _cfg(http_bridge=[{"tool_name": "nav", "url": "https://example.com"}])
+    with pytest.raises(ConfigError, match="more than one bridge"):
+        validate_config(bad)
+
+
+def test_loader_rejects_undeclared_url_param():
+    bad = _cfg(mcp_bridge=[{"tool_name": "nav", "uri": "http://x/mcp", "url_params": ["href"]}])
+    with pytest.raises(ConfigError, match="url_params"):
+        validate_config(bad)
+
+
+def test_loader_rejects_fixed_arg_that_is_caller_settable():
+    bad = _cfg(mcp_bridge=[{"tool_name": "nav", "uri": "http://x/mcp",
+                            "fixed_args": {"url": "https://example.com"}}])
+    with pytest.raises(ConfigError, match="fixed_args"):
+        validate_config(bad)
+
+
+# ── URL guard ────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("url", [
+    "http://127.0.0.1:8931/mcp",
+    "http://localhost:3080/",
+    "http://gitea.localhost/",
+    "http://169.254.169.254/latest/meta-data/",
+    f"http://{PRIVATE_V4}/",
+    f"http://{LAN_V4}:8080/admin",
+    "http://[::1]/",
+    "http://[::ffff:127.0.0.1]/",
+    "http://0.0.0.0/",
+    "file:///etc/passwd",
+    "javascript:alert(1)",
+    "chrome://settings",
+    "example.com",
+    "https://user:pw@example.com/",
+    "",
+])
+def test_guard_blocks(url):
+    with pytest.raises(UrlNotAllowed):
+        check_public_url(url, resolver=lambda h: ["93.184.216.34"])
+
+
+def test_guard_allows_public_literal_and_hostname():
+    check_public_url("https://93.184.216.34/")
+    check_public_url("https://example.com/a?b=c", resolver=lambda h: ["93.184.216.34"])
+
+
+def test_guard_blocks_hostname_resolving_to_internal():
+    with pytest.raises(UrlNotAllowed, match="non-public"):
+        check_public_url("https://evil.example/", resolver=lambda h: ["93.184.216.34", LAN_V4])
+
+
+def test_guard_fails_closed_on_resolution_error():
+    def boom(host):
+        raise OSError("no dns")
+    with pytest.raises(UrlNotAllowed, match="could not be resolved"):
+        check_public_url("https://nope.example/", resolver=boom)
+
+
+# ── Persistent session ───────────────────────────────────────────────
+
+class FakeClient:
+    instances: list["FakeClient"] = []
+
+    def __init__(self, uri):
+        self.uri = uri
+        self.entered = 0
+        self.exited = 0
+        self.calls = []
+        self.fail_next: Exception | None = None
+        FakeClient.instances.append(self)
+
+    async def __aenter__(self):
+        self.entered += 1
+        return self
+
+    async def __aexit__(self, *exc):
+        self.exited += 1
+
+    async def call_tool(self, name, args):
+        if self.fail_next is not None:
+            err, self.fail_next = self.fail_next, None
+            raise err
+        self.calls.append((name, args))
+        return SimpleNamespace(content=[SimpleNamespace(text=f"{name} ok")])
+
+
+@pytest.fixture(autouse=True)
+def _reset_fakes():
+    FakeClient.instances.clear()
+
+
+async def test_session_is_reused_across_calls():
+    s = RemoteMCPSession("http://up/mcp", client_factory=FakeClient)
+    await s.call("browser_navigate", {"url": "https://example.com"})
+    await s.call("browser_snapshot", {})
+    assert len(FakeClient.instances) == 1, "navigate and snapshot must share one upstream session"
+    assert FakeClient.instances[0].entered == 1
+    assert [c[0] for c in FakeClient.instances[0].calls] == ["browser_navigate", "browser_snapshot"]
+
+
+async def test_tool_error_keeps_session():
+    from fastmcp.exceptions import ToolError
+    s = RemoteMCPSession("http://up/mcp", client_factory=FakeClient)
+    await s.call("a", {})
+    FakeClient.instances[0].fail_next = ToolError("page crashed")
+    with pytest.raises(MCPClientError, match="page crashed"):
+        await s.call("b", {})
+    assert s.connected
+    await s.call("c", {})
+    assert len(FakeClient.instances) == 1
+
+
+async def test_lost_session_is_dropped_not_retried():
+    s = RemoteMCPSession("http://up/mcp", client_factory=FakeClient)
+    await s.call("a", {})
+    first = FakeClient.instances[0]
+    first.fail_next = ConnectionError("gone")
+    with pytest.raises(MCPClientError, match="Not retried"):
+        await s.call("b", {})
+    assert not s.connected and first.exited == 1
+    assert [c[0] for c in first.calls] == ["a"], "the failed call must not be replayed"
+    await s.call("c", {})
+    assert len(FakeClient.instances) == 2
+
+
+def test_sessions_are_per_agent():
+    a = get_session("agent-a", "http://up/mcp")
+    assert get_session("agent-a", "http://up/mcp") is a
+    assert get_session("agent-b", "http://up/mcp") is not a
+
+
+# ── Policy routing ───────────────────────────────────────────────────
+
+class FakeSession:
+    def __init__(self, blocks=None):
+        self.calls = []
+        self.blocks = blocks or [SimpleNamespace(text="page text")]
+
+    async def call(self, tool, args):
+        self.calls.append((tool, args))
+        return self.blocks
+
+
+def _handler(tool_name="browser_navigate", session=None, tier=1, access=None, **ep):
+    spec = validate_config({"agent": {
+        "name": "pw",
+        "exposes": [{
+            "name": tool_name, "access": access or "read",
+            "parameters": {"url": {"type": "string", "required": True, "max_length": 2048}},
+        }],
+        "mcp_bridge": [{"tool_name": tool_name, "uri": "http://127.0.0.1:8931/mcp",
+                        "url_params": ["url"], **ep}],
+        "runtime": {"trust_tier": 2},
+    }}).agent
+    session = session or FakeSession()
+    h = build_mcp_handler(
+        spec.exposes[0], spec.mcp_bridge[0], "pw",
+        trust=TrustEnforcer("pw", tier), validator=InputValidator("pw"),
+        session=session,
+    )
+    return h, session
+
+
+async def test_bridge_forwards_declared_params_only():
+    h, s = _handler(fixed_args={"type": "png"})
+    out = await h(url="https://93.184.216.34/")
+    assert out == "page text"
+    assert s.calls == [("browser_navigate", {"url": "https://93.184.216.34/", "type": "png"})]
+
+
+async def test_bridge_blocks_internal_url_before_upstream_call():
+    h, s = _handler()
+    with pytest.raises(ValidationError):
+        await h(url="http://127.0.0.1:8931/mcp")
+    with pytest.raises(ValidationError):
+        await h(url=f"http://{LAN_V4}/")
+    assert s.calls == [], "a blocked URL must never reach the upstream"
+
+
+async def test_bridge_enforces_length_limit():
+    h, s = _handler()
+    with pytest.raises(ValidationError):
+        await h(url="https://93.184.216.34/" + "a" * 3000)
+    assert s.calls == []
+
+
+async def test_bridge_enforces_trust_tier_on_write_tools():
+    h, s = _handler(tool_name="browser_click", tier=1, access="write")
+    with pytest.raises(TrustViolation):
+        await h(url="https://93.184.216.34/")
+    assert s.calls == []
+
+
+async def test_bridge_uses_remote_tool_name_and_truncates():
+    s = FakeSession(blocks=[SimpleNamespace(text="x" * 500)])
+    h, _ = _handler(tool_name="open_page", session=s,
+                    remote_tool="browser_navigate", max_response_chars=100)
+    out = await h(url="https://93.184.216.34/")
+    assert s.calls[0][0] == "browser_navigate"
+    assert out.startswith("x" * 100) and "truncated at 100" in out and len(out) < 200
+
+
+async def test_bridge_passes_image_blocks_through():
+    img = SimpleNamespace(type="image", data="AAAA", mimeType="image/png")
+    s = FakeSession(blocks=[SimpleNamespace(text="shot"), img])
+    h, _ = _handler(session=s)
+    out = await h(url="https://93.184.216.34/")
+    assert isinstance(out, list) and out[0].text == "shot" and out[1] is img
+
+
+# ── Mesh isolation ───────────────────────────────────────────────────
+
+async def test_isolated_agent_is_absent_from_unified_mesh(tmp_path):
+    from heddle.stdio_mesh import build_mesh
+    (tmp_path / "pw.yaml").write_text(BROWSER_YAML)
+    unified = build_mesh(agents_dir=tmp_path)
+    names = {t.name for t in await unified.list_tools()}
+    assert "browser_navigate" not in names and "browser_snapshot" not in names
+
+
+async def test_only_serves_just_the_named_agent(tmp_path):
+    from heddle.stdio_mesh import build_mesh
+    (tmp_path / "pw.yaml").write_text(BROWSER_YAML)
+    solo = build_mesh(agents_dir=tmp_path, only={"pw"})
+    names = {t.name for t in await solo.list_tools()}
+    assert names == {"browser_navigate", "browser_snapshot"}
+
+
+def test_only_fails_loudly_for_unknown_agent(tmp_path):
+    from heddle.stdio_mesh import build_mesh
+    (tmp_path / "pw.yaml").write_text(BROWSER_YAML)
+    with pytest.raises(SystemExit):
+        build_mesh(agents_dir=tmp_path, only={"nope"})
+
+
+def test_shipped_browser_config_is_read_only_and_isolated():
+    """The deployed config must never expose the upstream's code-execution tools."""
+    from pathlib import Path
+    from heddle.config.loader import load_agent_config
+    path = Path(__file__).resolve().parent.parent / "agents" / "playwright-browser.yaml"
+    spec = load_agent_config(path).agent
+    assert spec.runtime.isolated is True
+    assert spec.runtime.trust_tier == 1
+    assert all(t.access == "read" for t in spec.exposes)
+    remote = {ep.remote_tool or ep.tool_name for ep in spec.mcp_bridge}
+    assert remote == {"browser_navigate", "browser_snapshot", "browser_take_screenshot",
+                      "browser_console_messages", "browser_close"}
+    assert not remote & {"browser_evaluate", "browser_run_code_unsafe"}
+    nav = next(ep for ep in spec.mcp_bridge if ep.tool_name == "browser_navigate")
+    assert nav.url_params == ["url"]

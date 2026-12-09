@@ -110,6 +110,23 @@ class HttpEndpoint(_StrictBase):
     response_path: str | None = None
 
 
+class McpEndpoint(_StrictBase):
+    """Backs an exposed tool with a tool on an upstream MCP server."""
+    tool_name: str = Field(..., description="Which exposed tool this endpoint backs")
+    uri: str = Field(..., description="Upstream MCP server URI (streamable HTTP)")
+    remote_tool: str | None = Field(
+        default=None, description="Tool name on the upstream; defaults to tool_name")
+    url_params: list[str] = Field(
+        default_factory=list,
+        description="Parameters holding URLs; each must be http(s) to a public address")
+    fixed_args: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Arguments always sent to the upstream; callers cannot set or override them")
+    max_response_chars: int = Field(
+        default=50_000, ge=1, le=500_000,
+        description="Cap on text returned from the upstream per call")
+
+
 class TriggerConfig(_StrictBase):
     type: TriggerType
     schedule: str | None = None
@@ -133,6 +150,9 @@ class RuntimeConfig(_StrictBase):
     sandbox: SandboxType = SandboxType.none
     trust_tier: TrustTier = TrustTier.worker
     max_execution_time: str = "30s"
+    isolated: bool = Field(
+        default=False,
+        description="Never loaded into the unified mesh; served only when named with heddle-mesh --only")
     env: dict[str, str] = Field(default_factory=dict)
     model_config = ConfigDict(use_enum_values=True)
 
@@ -145,6 +165,7 @@ class AgentSpec(_StrictBase):
     consumes: list[ConsumedTool] = Field(default_factory=list)
     exposes: list[ExposedTool] = Field(default_factory=list)
     http_bridge: list[HttpEndpoint] = Field(default_factory=list)
+    mcp_bridge: list[McpEndpoint] = Field(default_factory=list)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     triggers: list[TriggerConfig] = Field(default_factory=list)
     escalation_rules: list[EscalationRuleConfig] = Field(default_factory=list)

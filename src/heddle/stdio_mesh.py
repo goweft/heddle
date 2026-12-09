@@ -15,6 +15,15 @@ vram-orchestrator's large-model-load hold apply on this path too.
 
 Claude Desktop gets every tool through one connection.
 
+Agents marked ``runtime.isolated: true`` are never part of that unified
+server. They are served only when named explicitly:
+
+    heddle-mesh --only playwright-browser
+
+which builds a server containing just the named agents and nothing else.
+This is how a tool that reads untrusted content (a browser) is kept out
+of sessions that also hold host-level tools.
+
 Entry point: `heddle-mesh` (registered in pyproject.toml).
 """
 import logging
@@ -26,15 +35,20 @@ logging.basicConfig(stream=sys.stderr, level=logging.INFO,
                     format="%(asctime)s [%(levelname)s] %(message)s")
 
 
-def build_mesh(agents_dir: Path | None = None):
+def build_mesh(agents_dir: Path | None = None, only: set[str] | None = None):
     """Build the unified FastMCP mesh server without running it.
 
     Separated from main() so the mesh construction -- including policy
     wiring for custom handlers -- is testable in-process.
+
+    With ``only``, build a server holding just those config-driven agents
+    (isolated ones included) and no custom handler agents. Without it,
+    build the unified mesh and skip every ``runtime.isolated`` agent.
     """
     from fastmcp import FastMCP
     from heddle.config.loader import load_agent_config, discover_configs
     from heddle.mcp.server import _register_http_tool, _register_passthrough_tool
+    from heddle.mcp.remote_bridge import register_mcp_tool
     from heddle.mcp.pipeline import ToolPolicy, guard, schema_for
     from heddle.security.audit import get_audit_logger
     from heddle.security.trust import TrustEnforcer
@@ -55,7 +69,8 @@ def build_mesh(agents_dir: Path | None = None):
         "vram-orchestrator",    # Custom handlers below
     }
 
-    unified = FastMCP(name="heddle-mesh")
+    only = set(only) if only else None
+    unified = FastMCP(name="heddle-mesh" if not only else "heddle-" + "-".join(sorted(only)))
     audit = get_audit_logger()
     broker = get_credential_broker()
 
@@ -122,6 +137,7 @@ def build_mesh(agents_dir: Path | None = None):
     configs = discover_configs(AGENTS_DIR)
     total_tools = 0
     loaded_agents = 0
+    loaded_names: set[str] = set()
 
     # ── Register HTTP bridge agents ─────────────────────────────────
 
@@ -129,13 +145,20 @@ def build_mesh(agents_dir: Path | None = None):
         try:
             config = load_agent_config(config_path)
             name = config.agent.name
-            if name in EXCLUDE:
+            if only is not None:
+                if name not in only:
+                    continue
+            elif name in EXCLUDE:
                 logging.info(f"Skipping: {name}")
+                continue
+            elif config.agent.runtime.isolated:
+                logging.info(f"Skipping isolated agent: {name} (serve with --only {name})")
                 continue
 
             spec = config.agent
             trust, validator, rate_limiter, escalation = _enforcement_stack(spec)
             bridge_map = {ep.tool_name: ep for ep in spec.http_bridge}
+            mcp_map = {ep.tool_name: ep for ep in spec.mcp_bridge}
 
             for tool in spec.exposes:
                 endpoint = bridge_map.get(tool.name)
@@ -143,15 +166,28 @@ def build_mesh(agents_dir: Path | None = None):
                     _register_http_tool(unified, tool, endpoint, spec.name,
                                         trust, audit, broker,
                                         validator, rate_limiter, escalation)
+                elif tool.name in mcp_map:
+                    register_mcp_tool(unified, tool, mcp_map[tool.name], spec.name,
+                                      trust, audit,
+                                      validator, rate_limiter, escalation)
                 else:
                     _register_passthrough_tool(unified, tool, spec.name, audit)
 
             total_tools += len(spec.exposes)
             loaded_agents += 1
+            loaded_names.add(name)
             logging.info(f"Loaded {name}: {len(spec.exposes)} tools")
 
         except Exception as exc:
             logging.error(f"Failed to load {config_path.name}: {exc}")
+
+    if only is not None:
+        missing = only - loaded_names
+        if missing:
+            raise SystemExit(
+                f"heddle-mesh --only: agent(s) {sorted(missing)} not found or failed to load")
+        logging.info(f"Isolated MCP server: {total_tools} tools from {loaded_agents} agents")
+        return unified
 
     # ── Register custom handler agents ──────────────────────────────
 
@@ -317,7 +353,13 @@ def build_mesh(agents_dir: Path | None = None):
 
 
 def main():
-    unified = build_mesh()
+    import argparse
+    parser = argparse.ArgumentParser(prog="heddle-mesh")
+    parser.add_argument(
+        "--only", action="append", metavar="AGENT",
+        help="serve only this agent (repeatable); required for isolated agents")
+    args = parser.parse_args()
+    unified = build_mesh(only=set(args.only) if args.only else None)
     unified.run(transport="stdio")
 
 

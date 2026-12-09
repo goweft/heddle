@@ -63,10 +63,16 @@ def build_mcp_server(config: AgentConfig) -> FastMCP:
         ep.tool_name: ep for ep in spec.http_bridge
     }
 
+    mcp_map = {ep.tool_name: ep for ep in spec.mcp_bridge}
+
     for tool in spec.exposes:
         endpoint = bridge_map.get(tool.name)
         if endpoint:
             _register_http_tool(mcp, tool, endpoint, spec.name, trust, audit, broker, validator, rate_limiter, escalation)
+        elif tool.name in mcp_map:
+            from heddle.mcp.remote_bridge import register_mcp_tool
+            register_mcp_tool(mcp, tool, mcp_map[tool.name], spec.name, trust, audit,
+                              validator, rate_limiter, escalation)
         else:
             _register_passthrough_tool(mcp, tool, spec.name, audit)
 

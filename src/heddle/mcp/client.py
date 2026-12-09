@@ -1,19 +1,23 @@
-"""Heddle MCP client — for agents that consume other agents' tools.
+"""Heddle MCP client -- for agents that consume tools on other MCP servers.
 
-When an agent declares 'consumes' in its config, the runtime creates
-MCP client connections to those servers. This module handles:
-- Connecting to other Heddle agents or external MCP servers
-- Tool discovery on connected servers
-- Proxied tool calls with audit logging
+Two layers:
+
+* :class:`RemoteMCPSession` -- one long-lived MCP session to an upstream
+  server. Stateful upstreams (a browser) keep their state per session, so
+  the session must outlive a single call: opening a new connection per
+  call would hand ``navigate`` and ``snapshot`` two different browsers.
+* :class:`HeddleMCPClient` / :class:`AgentMesh` -- audited convenience
+  wrappers used by agents that declare ``consumes``.
+
+Policy enforcement for bridged tools lives in ``mcp/remote_bridge.py``;
+this module only moves calls.
 """
 
 from __future__ import annotations
 
-import json
+import asyncio
 import logging
-from typing import Any
-
-import httpx
+from typing import Any, Callable
 
 from heddle.security.audit import get_audit_logger
 
@@ -24,11 +28,111 @@ class MCPClientError(Exception):
     """Error communicating with a remote MCP server."""
 
 
-class HeddleMCPClient:
-    """Client for calling tools on another Heddle agent or MCP server.
+def _default_client_factory(uri: str) -> Any:
+    from fastmcp import Client
+    return Client(uri)
 
-    Supports streamable-http transport for remote Heddle agents.
+
+class RemoteMCPSession:
+    """A persistent, serialized session to one upstream MCP server.
+
+    * Connects lazily on first use and stays connected across calls.
+    * Calls are serialized: a stateful upstream sees one call at a time.
+    * A call that fails for any reason other than the upstream tool
+      reporting an error drops the session. The failed call is NOT
+      retried -- it may already have taken effect, and the upstream's
+      state (the open page) is gone with the old session. The error says
+      so, and the next call connects fresh.
     """
+
+    def __init__(self, uri: str, client_factory: Callable[[str], Any] | None = None):
+        self.uri = uri
+        self._factory = client_factory or _default_client_factory
+        self._client: Any = None
+        self._lock: asyncio.Lock | None = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    @property
+    def connected(self) -> bool:
+        return self._client is not None
+
+    async def _ensure(self) -> Any:
+        if self._client is None:
+            client = self._factory(self.uri)
+            try:
+                await client.__aenter__()
+            except Exception as exc:
+                raise MCPClientError(f"Cannot connect to {self.uri}: {exc}") from exc
+            self._client = client
+            logger.info("MCP session opened: %s", self.uri)
+        return self._client
+
+    async def _drop(self) -> None:
+        client, self._client = self._client, None
+        if client is not None:
+            try:
+                await client.__aexit__(None, None, None)
+            except Exception:  # already broken; nothing useful to do
+                pass
+
+    async def list_tools(self) -> list[Any]:
+        async with self._get_lock():
+            client = await self._ensure()
+            try:
+                return list(await client.list_tools())
+            except Exception as exc:
+                await self._drop()
+                raise MCPClientError(f"Cannot list tools on {self.uri}: {exc}") from exc
+
+    async def call(self, tool_name: str, arguments: dict[str, Any] | None = None) -> list[Any]:
+        """Call a remote tool; return its content blocks (text, image, ...)."""
+        from fastmcp.exceptions import ToolError
+
+        async with self._get_lock():
+            client = await self._ensure()
+            try:
+                result = await client.call_tool(tool_name, arguments or {})
+            except ToolError as exc:
+                # The upstream ran the tool and reported failure; session is fine.
+                raise MCPClientError(f"{tool_name} failed on {self.uri}: {exc}") from exc
+            except Exception as exc:
+                await self._drop()
+                raise MCPClientError(
+                    f"Session to {self.uri} was lost during {tool_name} ({exc}). "
+                    "Not retried; upstream state was reset and the next call "
+                    "starts a fresh session."
+                ) from exc
+            content = getattr(result, "content", None)
+            if content is None:
+                return []
+            return list(content) if isinstance(content, (list, tuple)) else [content]
+
+    async def close(self) -> None:
+        async with self._get_lock():
+            await self._drop()
+
+
+_sessions: dict[tuple[str, str], RemoteMCPSession] = {}
+
+
+def get_session(agent_name: str, uri: str) -> RemoteMCPSession:
+    """Return the shared session for (agent, upstream), creating it once.
+
+    Keyed by agent so two agents bridging the same upstream never share
+    upstream state such as a browser page.
+    """
+    key = (agent_name, uri)
+    if key not in _sessions:
+        _sessions[key] = RemoteMCPSession(uri)
+    return _sessions[key]
+
+
+class HeddleMCPClient:
+    """Audited client for calling tools on another Heddle agent or MCP server."""
 
     def __init__(self, agent_name: str, target_uri: str):
         """Initialize client.
@@ -40,65 +144,43 @@ class HeddleMCPClient:
         self.agent_name = agent_name
         self.target_uri = target_uri
         self._audit = get_audit_logger()
+        self._session = RemoteMCPSession(target_uri)
         self._tools_cache: list[dict] | None = None
 
     async def list_tools(self) -> list[dict[str, Any]]:
         """List available tools on the remote MCP server."""
-        if self._tools_cache is not None:
-            return self._tools_cache
-
-        try:
-            from fastmcp import Client
-            async with Client(self.target_uri) as client:
-                tools = await client.list_tools()
-                self._tools_cache = [
-                    {"name": t.name, "description": t.description}
-                    for t in tools
-                ]
-                return self._tools_cache
-        except Exception as exc:
-            logger.error("Failed to list tools on %s: %s", self.target_uri, exc)
-            raise MCPClientError(f"Cannot connect to {self.target_uri}: {exc}") from exc
+        if self._tools_cache is None:
+            tools = await self._session.list_tools()
+            self._tools_cache = [
+                {"name": t.name, "description": t.description} for t in tools
+            ]
+        return self._tools_cache
 
     async def call_tool(self, tool_name: str, arguments: dict[str, Any] | None = None) -> str:
-        """Call a tool on the remote MCP server.
-
-        Returns the tool's text response.
-        """
+        """Call a tool on the remote MCP server; return its text content."""
         import time
         start = time.monotonic()
         arguments = arguments or {}
-
         try:
-            from fastmcp import Client
-            async with Client(self.target_uri) as client:
-                result = await client.call_tool(tool_name, arguments)
-
-                # Extract text from FastMCP 3.x CallToolResult
-                if hasattr(result, "content") and result.content:
-                    if isinstance(result.content, list):
-                        text = result.content[0].text
-                    else:
-                        text = str(result.content)
-                else:
-                    text = str(result)
-
-            duration = (time.monotonic() - start) * 1000
-            self._audit.log_tool_call(
-                self.agent_name, f"remote:{tool_name}",
-                parameters=arguments, result_status="success",
-                duration_ms=duration,
-            )
-            return text
-
-        except Exception as exc:
-            duration = (time.monotonic() - start) * 1000
+            blocks = await self._session.call(tool_name, arguments)
+        except MCPClientError as exc:
             self._audit.log_tool_call(
                 self.agent_name, f"remote:{tool_name}",
                 parameters=arguments, result_status="error",
-                error=str(exc), duration_ms=duration,
+                error=str(exc), duration_ms=(time.monotonic() - start) * 1000,
             )
-            raise MCPClientError(f"Tool call failed ({tool_name} on {self.target_uri}): {exc}") from exc
+            raise
+        self._audit.log_tool_call(
+            self.agent_name, f"remote:{tool_name}",
+            parameters=arguments, result_status="success",
+            duration_ms=(time.monotonic() - start) * 1000,
+        )
+        return "\n".join(
+            b.text for b in blocks if isinstance(getattr(b, "text", None), str)
+        )
+
+    async def close(self) -> None:
+        await self._session.close()
 
 
 class AgentMesh:

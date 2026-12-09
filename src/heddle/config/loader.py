@@ -53,6 +53,35 @@ def validate_config(data: dict, source: str = "<unknown>") -> AgentConfig:
                 f"which is not in exposes. Available: {exposed_names}"
             )
 
+    exposed = {t.name: t for t in config.agent.exposes}
+    http_backed = {ep.tool_name for ep in config.agent.http_bridge}
+    seen_mcp: set[str] = set()
+    for mep in config.agent.mcp_bridge:
+        if mep.tool_name not in exposed:
+            raise ConfigError(
+                f"mcp_bridge references tool '{mep.tool_name}' "
+                f"which is not in exposes. Available: {exposed_names}"
+            )
+        if mep.tool_name in http_backed or mep.tool_name in seen_mcp:
+            raise ConfigError(
+                f"Tool '{mep.tool_name}' has more than one bridge; "
+                f"a tool is backed by exactly one http_bridge or mcp_bridge entry."
+            )
+        seen_mcp.add(mep.tool_name)
+        declared = set(exposed[mep.tool_name].parameters)
+        unknown = [p for p in mep.url_params if p not in declared]
+        if unknown:
+            raise ConfigError(
+                f"mcp_bridge '{mep.tool_name}': url_params {unknown} are not "
+                f"declared parameters of the tool."
+            )
+        overlap = sorted(declared & set(mep.fixed_args))
+        if overlap:
+            raise ConfigError(
+                f"mcp_bridge '{mep.tool_name}': fixed_args {overlap} are also "
+                f"declared parameters; a fixed argument cannot be caller-settable."
+            )
+
     # Access mode vs trust tier validation
     for tool in config.agent.exposes:
         if tool.access == "write" and config.agent.runtime.trust_tier == 1:
