@@ -250,7 +250,9 @@ heddle mesh agents/
 
 Each agent gets its own HTTP port, bound to `127.0.0.1` by default. Agents
 have no client authentication, so pass `--host` to expose them only on a
-network you trust. Agents marked `runtime.isolated` are not started here.
+network you trust. Agents marked `runtime.isolated` are not started here,
+and neither are custom handler agents (`daily-ops`, `vram-orchestrator`),
+which are served only by `heddle-mesh`.
 
 ### Security operations
 

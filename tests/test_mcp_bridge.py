@@ -422,3 +422,58 @@ def test_http_mesh_binds_loopback_by_default():
 def test_is_loopback(host, expected):
     from heddle.runtime.multi import is_loopback
     assert is_loopback(host) is expected
+
+
+def test_http_mesh_skips_custom_handler_agents_and_records_why(tmp_path):
+    agents = tmp_path / "agents"
+    agents.mkdir()
+    (agents / "a-daily.yaml").write_text(OPEN_YAML.replace("name: open", "name: daily-ops"))
+    (agents / "b-open.yaml").write_text(OPEN_YAML)
+    (agents / "c-pw.yaml").write_text(BROWSER_YAML)
+    runner, reg = _runner(tmp_path)
+    assert runner.add_directory(agents, base_port=9700) == 1
+    assert [(e["name"], e["port"]) for e in runner._agents] == [("open", 9701)]
+    assert runner.skipped == [("daily-ops", "custom handlers"), ("pw", "isolated")]
+    reg.close()
+
+
+def test_http_mesh_refuses_explicit_custom_handler_agent(tmp_path):
+    (tmp_path / "vram.yaml").write_text(OPEN_YAML.replace("name: open", "name: vram-orchestrator"))
+    runner, reg = _runner(tmp_path)
+    with pytest.raises(ValueError, match="custom handlers"):
+        runner.add(tmp_path / "vram.yaml")
+    assert runner._agents == []
+    reg.close()
+
+
+def test_http_mesh_shipped_agents_exclude_custom_handlers(tmp_path):
+    from pathlib import Path
+    from heddle.config.selection import CUSTOM_HANDLER_AGENTS
+    shipped = Path(__file__).resolve().parent.parent / "agents"
+    runner, reg = _runner(tmp_path)
+    runner.add_directory(shipped)
+    names = {e["name"] for e in runner._agents}
+    assert names and not names & CUSTOM_HANDLER_AGENTS
+    assert CUSTOM_HANDLER_AGENTS <= {n for n, r in runner.skipped if r == "custom handlers"}
+    reg.close()
+
+
+def test_mesh_command_names_unserved_custom_handler_agents(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+    from heddle.cli import cli
+    from heddle.runtime import multi
+
+    async def _no_run(self, host="127.0.0.1", transport="streamable-http"):
+        return None
+
+    monkeypatch.setattr(multi.MultiAgentRunner, "run_all", _no_run)
+    _Reg = multi.Registry
+    monkeypatch.setattr(multi, "Registry", lambda: _Reg(db_path=tmp_path / "reg.db"))
+    agents = tmp_path / "agents"
+    agents.mkdir()
+    (agents / "a-daily.yaml").write_text(OPEN_YAML.replace("name: open", "name: daily-ops"))
+    (agents / "b-open.yaml").write_text(OPEN_YAML)
+    result = CliRunner().invoke(cli, ["mesh", str(agents)])
+    assert result.exit_code == 0, result.output
+    assert "Starting 1 agents" in result.output
+    assert "Not served over HTTP" in result.output and "daily-ops" in result.output

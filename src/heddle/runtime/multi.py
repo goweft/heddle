@@ -45,6 +45,8 @@ class MultiAgentRunner:
     def __init__(self, registry: Registry | None = None):
         self._registry = registry or Registry()
         self._agents: list[dict[str, Any]] = []
+        # (agent name, reason) for each config add_directory() left out.
+        self.skipped: list[tuple[str, str]] = []
         self._audit = get_audit_logger()
 
     def add(self, config_path: str | Path, port: int | None = None) -> dict[str, Any]:
@@ -53,8 +55,19 @@ class MultiAgentRunner:
         Without ``port``, the agent takes the port after the highest one
         queued so far, so it never lands on a port already assigned and
         never reuses a gap left by a skipped config.
+
+        Raises ``ValueError`` for a custom handler agent: its tools are
+        Python handlers that only the stdio mesh registers, so over HTTP
+        it would serve stubs.
         """
-        return self._queue(load_agent_config(config_path), config_path, port)
+        from heddle.config.selection import CUSTOM_HANDLER_AGENTS
+
+        config = load_agent_config(config_path)
+        if config.agent.name in CUSTOM_HANDLER_AGENTS:
+            raise ValueError(
+                f"{config.agent.name} uses custom handlers and is not supported "
+                "by the HTTP mesh; it is served only by heddle-mesh (stdio)")
+        return self._queue(config, config_path, port)
 
     def _queue(self, config: AgentConfig, config_path: str | Path,
                port: int | None = None) -> dict[str, Any]:
@@ -78,12 +91,14 @@ class MultiAgentRunner:
     def add_directory(self, directory: str | Path, base_port: int = DEFAULT_BASE_PORT) -> int:
         """Add the agent configs from a directory; return how many were queued.
 
-        Skips ``runtime.isolated`` agents and disabled configs, matching the
-        stdio mesh. Ports stay tied to each config's position in the
-        directory, so skipping one never moves another agent's port. An
-        agent skipped here can still be queued explicitly with ``add()``.
+        Skips ``runtime.isolated`` agents, disabled configs and custom
+        handler agents; each is recorded in ``self.skipped`` with a reason.
+        Ports stay tied to each config's position in the directory, so
+        skipping one never moves another agent's port. An isolated or
+        disabled agent can still be queued explicitly with ``add()``; a
+        custom handler agent cannot.
         """
-        from heddle.config.selection import DISABLED_AGENTS
+        from heddle.config.selection import CUSTOM_HANDLER_AGENTS, DISABLED_AGENTS
 
         configs = discover_configs(directory)
         queued = 0
@@ -91,10 +106,16 @@ class MultiAgentRunner:
             config = load_agent_config(path)
             spec = config.agent
             if spec.runtime.isolated:
-                logger.info("Skipping isolated agent: %s", spec.name)
-                continue
-            if spec.name in DISABLED_AGENTS:
-                logger.info("Skipping disabled agent: %s", spec.name)
+                reason = "isolated"
+            elif spec.name in DISABLED_AGENTS:
+                reason = "disabled"
+            elif spec.name in CUSTOM_HANDLER_AGENTS:
+                reason = "custom handlers"
+            else:
+                reason = None
+            if reason:
+                logger.info("Skipping %s agent: %s", reason, spec.name)
+                self.skipped.append((spec.name, reason))
                 continue
             self._queue(config, path, port=base_port + i)
             queued += 1

@@ -441,6 +441,11 @@ def mesh(agents_dir: str, host: str, base_port: int, transport: str):
     console.print(f"\n[bold cyan]Heddle Mesh[/] Starting {count} agents")
     for entry in runner._agents:
         console.print(f"  {entry['name']} -> http://{host}:{entry['port']}/mcp")
+    custom = [name for name, reason in runner.skipped if reason == "custom handlers"]
+    if custom:
+        console.print(
+            f"[yellow]Not served over HTTP:[/] {', '.join(custom)} "
+            "(custom handlers; served only by heddle-mesh)")
     console.print()
     try:
         asyncio.run(runner.run_all(host=host, transport=transport))
