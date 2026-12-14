@@ -54,11 +54,28 @@ class MultiAgentRunner:
         return entry
 
     def add_directory(self, directory: str | Path, base_port: int = DEFAULT_BASE_PORT) -> int:
-        """Add all agent configs from a directory."""
+        """Add the agent configs from a directory; return how many were queued.
+
+        Skips ``runtime.isolated`` agents and disabled configs, matching the
+        stdio mesh. Ports stay tied to each config's position in the
+        directory, so skipping one never moves another agent's port. An
+        agent skipped here can still be queued explicitly with ``add()``.
+        """
+        from heddle.config.selection import DISABLED_AGENTS
+
         configs = discover_configs(directory)
+        queued = 0
         for i, path in enumerate(configs):
+            spec = load_agent_config(path).agent
+            if spec.runtime.isolated:
+                logger.info("Skipping isolated agent: %s", spec.name)
+                continue
+            if spec.name in DISABLED_AGENTS:
+                logger.info("Skipping disabled agent: %s", spec.name)
+                continue
             self.add(path, port=base_port + i)
-        return len(configs)
+            queued += 1
+        return queued
 
     def register_all(self) -> None:
         """Register all queued agents in the registry."""

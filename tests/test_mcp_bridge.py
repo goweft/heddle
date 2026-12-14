@@ -322,3 +322,60 @@ def test_shipped_browser_config_is_read_only_and_isolated():
     assert not remote & {"browser_evaluate", "browser_run_code_unsafe"}
     nav = next(ep for ep in spec.mcp_bridge if ep.tool_name == "browser_navigate")
     assert nav.url_params == ["url"]
+
+
+# ── Launcher consistency ─────────────────────────────────────────────
+
+OPEN_YAML = """
+agent:
+  name: open
+  description: "test non-isolated agent"
+  exposes:
+    - name: ping
+      access: read
+"""
+
+
+def _runner(tmp_path):
+    from heddle.mcp.registry import Registry
+    from heddle.runtime.multi import MultiAgentRunner
+    reg = Registry(db_path=tmp_path / "reg.db")
+    return MultiAgentRunner(registry=reg), reg
+
+
+def test_http_mesh_skips_isolated_agents_and_keeps_ports(tmp_path):
+    agents = tmp_path / "agents"
+    agents.mkdir()
+    (agents / "a-pw.yaml").write_text(BROWSER_YAML)
+    (agents / "b-open.yaml").write_text(OPEN_YAML)
+    runner, reg = _runner(tmp_path)
+    assert runner.add_directory(agents, base_port=9500) == 1
+    assert [(e["name"], e["port"]) for e in runner._agents] == [("open", 9501)]
+    reg.close()
+
+
+def test_http_mesh_can_still_add_isolated_agent_explicitly(tmp_path):
+    (tmp_path / "pw.yaml").write_text(BROWSER_YAML)
+    runner, reg = _runner(tmp_path)
+    assert runner.add(tmp_path / "pw.yaml", port=9600)["name"] == "pw"
+    reg.close()
+
+
+def test_http_mesh_skips_isolated_and_disabled_shipped_agents(tmp_path):
+    from pathlib import Path
+    from heddle.config.selection import DISABLED_AGENTS
+    shipped = Path(__file__).resolve().parent.parent / "agents"
+    runner, reg = _runner(tmp_path)
+    runner.add_directory(shipped)
+    names = {e["name"] for e in runner._agents}
+    assert names and "playwright-browser" not in names
+    assert not names & DISABLED_AGENTS
+    reg.close()
+
+
+def test_only_rejects_custom_handler_agent(tmp_path):
+    """--only on a custom handler agent must fail, not serve audit-only stubs."""
+    from heddle.stdio_mesh import build_mesh
+    (tmp_path / "daily-ops.yaml").write_text(OPEN_YAML.replace("name: open", "name: daily-ops"))
+    with pytest.raises(SystemExit, match="custom handlers"):
+        build_mesh(agents_dir=tmp_path, only={"daily-ops"})

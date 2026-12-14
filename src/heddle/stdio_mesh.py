@@ -42,11 +42,13 @@ def build_mesh(agents_dir: Path | None = None, only: set[str] | None = None):
     wiring for custom handlers -- is testable in-process.
 
     With ``only``, build a server holding just those config-driven agents
-    (isolated ones included) and no custom handler agents. Without it,
+    (isolated ones included) and no custom handler agents; naming a
+    custom handler agent is an error rather than a stub server. Without it,
     build the unified mesh and skip every ``runtime.isolated`` agent.
     """
     from fastmcp import FastMCP
     from heddle.config.loader import load_agent_config, discover_configs
+    from heddle.config.selection import CUSTOM_HANDLER_AGENTS, DISABLED_AGENTS
     from heddle.mcp.server import _register_http_tool, _register_passthrough_tool
     from heddle.mcp.remote_bridge import register_mcp_tool
     from heddle.mcp.pipeline import ToolPolicy, guard, schema_for
@@ -61,15 +63,17 @@ def build_mesh(agents_dir: Path | None = None, only: set[str] | None = None):
     AGENTS_DIR = Path(agents_dir) if agents_dir else Path(os.environ.get(
         "HEDDLE_AGENTS_DIR", str(_project_root / "agents")))
 
-    # Agents to exclude from HTTP bridge loading (custom handlers registered below)
-    EXCLUDE = {
-        "uptime-kuma-bridge",   # WebSocket API, not REST
-        "gitea-bridge",         # Wrong URLs, superseded by gitea-api-bridge
-        "daily-ops",            # Custom handlers below
-        "vram-orchestrator",    # Custom handlers below
-    }
+    # Agents to exclude from HTTP bridge loading: disabled configs, plus
+    # custom handler agents (registered below instead).
+    EXCLUDE = DISABLED_AGENTS | CUSTOM_HANDLER_AGENTS
 
     only = set(only) if only else None
+    if only:
+        custom = only & CUSTOM_HANDLER_AGENTS
+        if custom:
+            raise SystemExit(
+                f"heddle-mesh --only: agent(s) {sorted(custom)} use custom handlers "
+                "and are served only by the unified mesh (run heddle-mesh without --only)")
     unified = FastMCP(name="heddle-mesh" if not only else "heddle-" + "-".join(sorted(only)))
     audit = get_audit_logger()
     broker = get_credential_broker()
