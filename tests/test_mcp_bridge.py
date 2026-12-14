@@ -379,3 +379,28 @@ def test_only_rejects_custom_handler_agent(tmp_path):
     (tmp_path / "daily-ops.yaml").write_text(OPEN_YAML.replace("name: open", "name: daily-ops"))
     with pytest.raises(SystemExit, match="custom handlers"):
         build_mesh(agents_dir=tmp_path, only={"daily-ops"})
+
+
+def test_http_mesh_default_port_never_collides_after_directory_gaps(tmp_path):
+    """add() after add_directory() must not reuse a port left queued past a gap."""
+    from pathlib import Path
+    shipped = Path(__file__).resolve().parent.parent / "agents"
+    runner, reg = _runner(tmp_path)
+    runner.add_directory(shipped)
+    highest = max(e["port"] for e in runner._agents)
+    entry = runner.add(shipped / "playwright-browser.yaml")
+    ports = [e["port"] for e in runner._agents]
+    assert entry["port"] == highest + 1
+    assert len(ports) == len(set(ports))
+    reg.close()
+
+
+def test_http_mesh_default_ports_start_at_base_and_increment(tmp_path):
+    from heddle.runtime.multi import DEFAULT_BASE_PORT
+    (tmp_path / "open.yaml").write_text(OPEN_YAML)
+    (tmp_path / "pw.yaml").write_text(BROWSER_YAML)
+    runner, reg = _runner(tmp_path)
+    first = runner.add(tmp_path / "open.yaml")
+    second = runner.add(tmp_path / "pw.yaml")
+    assert (first["port"], second["port"]) == (DEFAULT_BASE_PORT, DEFAULT_BASE_PORT + 1)
+    reg.close()

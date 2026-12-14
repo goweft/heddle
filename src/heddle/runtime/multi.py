@@ -36,12 +36,22 @@ class MultiAgentRunner:
         self._audit = get_audit_logger()
 
     def add(self, config_path: str | Path, port: int | None = None) -> dict[str, Any]:
-        """Add an agent to the run list."""
-        config = load_agent_config(config_path)
+        """Add an agent to the run list.
+
+        Without ``port``, the agent takes the port after the highest one
+        queued so far, so it never lands on a port already assigned and
+        never reuses a gap left by a skipped config.
+        """
+        return self._queue(load_agent_config(config_path), config_path, port)
+
+    def _queue(self, config: AgentConfig, config_path: str | Path,
+               port: int | None = None) -> dict[str, Any]:
+        """Queue an already-loaded config."""
         spec = config.agent
 
         if port is None:
-            port = DEFAULT_BASE_PORT + len(self._agents)
+            port = max((e["port"] for e in self._agents),
+                       default=DEFAULT_BASE_PORT - 1) + 1
 
         entry = {
             "config": config,
@@ -66,14 +76,15 @@ class MultiAgentRunner:
         configs = discover_configs(directory)
         queued = 0
         for i, path in enumerate(configs):
-            spec = load_agent_config(path).agent
+            config = load_agent_config(path)
+            spec = config.agent
             if spec.runtime.isolated:
                 logger.info("Skipping isolated agent: %s", spec.name)
                 continue
             if spec.name in DISABLED_AGENTS:
                 logger.info("Skipping disabled agent: %s", spec.name)
                 continue
-            self.add(path, port=base_port + i)
+            self._queue(config, path, port=base_port + i)
             queued += 1
         return queued
 
