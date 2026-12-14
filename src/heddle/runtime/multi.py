@@ -21,6 +21,18 @@ from heddle.security.audit import get_audit_logger
 logger = logging.getLogger(__name__)
 
 DEFAULT_BASE_PORT = 8200
+DEFAULT_HOST = "127.0.0.1"
+
+
+def is_loopback(host: str) -> bool:
+    """True if ``host`` only accepts connections from this machine."""
+    import ipaddress
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
 
 
 class MultiAgentRunner:
@@ -102,7 +114,7 @@ class MultiAgentRunner:
 
     async def run_all(
         self,
-        host: str = "0.0.0.0",
+        host: str = DEFAULT_HOST,
         transport: str = "streamable-http",
     ) -> None:
         """Start all agents concurrently.

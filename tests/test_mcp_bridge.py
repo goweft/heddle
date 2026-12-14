@@ -93,7 +93,7 @@ def test_loader_rejects_fixed_arg_that_is_caller_settable():
 
 @pytest.mark.parametrize("url", [
     "http://127.0.0.1:8931/mcp",
-    "http://localhost:3080/",
+    "http://localhost:8080/",
     "http://gitea.localhost/",
     "http://169.254.169.254/latest/meta-data/",
     f"http://{PRIVATE_V4}/",
@@ -404,3 +404,21 @@ def test_http_mesh_default_ports_start_at_base_and_increment(tmp_path):
     second = runner.add(tmp_path / "pw.yaml")
     assert (first["port"], second["port"]) == (DEFAULT_BASE_PORT, DEFAULT_BASE_PORT + 1)
     reg.close()
+
+
+def test_http_mesh_binds_loopback_by_default():
+    import inspect
+    from heddle.cli import cli
+    from heddle.runtime.multi import MultiAgentRunner
+    host_opt = next(p for p in cli.commands["mesh"].params if p.name == "host")
+    assert host_opt.default == "127.0.0.1"
+    assert inspect.signature(MultiAgentRunner.run_all).parameters["host"].default == "127.0.0.1"
+
+
+@pytest.mark.parametrize("host,expected", [
+    ("127.0.0.1", True), ("localhost", True), ("::1", True), ("[::1]", True),
+    ("0.0.0.0", False), ("::", False), ("192.0.2.10", False), ("example.com", False),
+])
+def test_is_loopback(host, expected):
+    from heddle.runtime.multi import is_loopback
+    assert is_loopback(host) is expected

@@ -248,6 +248,10 @@ heddle generate "agent that wraps the weather API at localhost:5000"
 heddle mesh agents/
 ```
 
+Each agent gets its own HTTP port, bound to `127.0.0.1` by default. Agents
+have no client authentication, so pass `--host` to expose them only on a
+network you trust. Agents marked `runtime.isolated` are not started here.
+
 ### Security operations
 
 ```bash

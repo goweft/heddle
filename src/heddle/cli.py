@@ -414,7 +414,9 @@ def secrets_policy():
 
 @cli.command()
 @click.argument("agents_dir", type=click.Path(exists=True), default="agents")
-@click.option("--host", default="0.0.0.0", help="Bind address")
+@click.option("--host", default="127.0.0.1", show_default=True,
+              help="Bind address. Agents have no client authentication; "
+                   "only bind beyond loopback on a network you trust.")
 @click.option("--base-port", default=8200, type=int, help="Starting port")
 @click.option("--transport", default="streamable-http")
 def mesh(agents_dir: str, host: str, base_port: int, transport: str):
@@ -422,10 +424,15 @@ def mesh(agents_dir: str, host: str, base_port: int, transport: str):
 
     \b
     Example:
-      heddle mesh agents/            # starts all .yaml configs
+      heddle mesh agents/            # starts all .yaml configs on 127.0.0.1
       heddle mesh agents/ --base-port 8300
     """
-    from heddle.runtime.multi import MultiAgentRunner
+    from heddle.runtime.multi import MultiAgentRunner, is_loopback
+    if not is_loopback(host):
+        console.print(
+            f"[bold yellow]Warning:[/] binding to {host}. Heddle agents have no "
+            "client authentication: anyone who can reach this address can call "
+            "their tools, including tools that use brokered credentials.")
     runner = MultiAgentRunner()
     count = runner.add_directory(agents_dir, base_port=base_port)
     if count == 0:
