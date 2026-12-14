@@ -215,6 +215,10 @@ An orchestration agent that queries Prometheus, a RAG search API, and Ollama in 
 
 A FastAPI + React dashboard for mesh topology, agent status, live audit stream, credential policy, and config signatures.
 
+It binds to `127.0.0.1:8300` by default and has no authentication. To reach it from
+other devices, bind it to an address only trusted devices can reach, such as a VPN
+interface: `heddle-dashboard 8300 --host <vpn-address>`.
+
 ---
 
 <h2 id="quick-start">Quick Start</h2>

@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -36,12 +35,9 @@ if _CAS_SRC.exists() and str(_CAS_SRC) not in sys.path:
 def create_app() -> FastAPI:
     app = FastAPI(title="Heddle Dashboard", version="1.0.0")
 
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    # No CORS middleware: the bundled frontend is served from this same
+    # origin, and a wildcard policy would let any web page a user has open
+    # read the audit log and credential policy.
 
     # ── CAS — Conversational Agent Shell ─────────────────────────
     # Mounted here so CAS shares the Heddle process and port.

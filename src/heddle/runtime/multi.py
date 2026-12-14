@@ -24,15 +24,7 @@ DEFAULT_BASE_PORT = 8200
 DEFAULT_HOST = "127.0.0.1"
 
 
-def is_loopback(host: str) -> bool:
-    """True if ``host`` only accepts connections from this machine."""
-    import ipaddress
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host.strip("[]")).is_loopback
-    except ValueError:
-        return False
+from heddle.security.netguard import is_loopback  # noqa: E402,F401  (re-exported for the CLI)
 
 
 class MultiAgentRunner:

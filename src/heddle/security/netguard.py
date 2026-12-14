@@ -93,3 +93,13 @@ def check_public_url(url: str, resolver: Resolver | None = None) -> None:
                 f"host {host!r} resolves to non-public address {addr}; "
                 "internal networks are blocked"
             )
+
+
+def is_loopback(host: str) -> bool:
+    """True if a server bound to ``host`` only accepts connections from this machine."""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
