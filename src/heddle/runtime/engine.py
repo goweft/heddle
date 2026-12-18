@@ -19,6 +19,20 @@ DEFAULT_AGENTS_DIR = Path.home() / ".heddle" / "agents"
 DEFAULT_HOST = "127.0.0.1"
 
 
+def bridge_types(spec) -> dict[str, str]:
+    """How each exposed tool is served: ``http``, ``mcp`` or ``stub``.
+
+    ``http`` tools call an HTTP endpoint (http_bridge), ``mcp`` tools
+    forward to an upstream MCP server (mcp_bridge), and ``stub`` tools
+    have no bridge and return a placeholder. Every report of a tool's
+    bridge uses this, so the CLI and the registry cannot disagree.
+    """
+    http = {ep.tool_name for ep in spec.http_bridge}
+    mcp = {ep.tool_name for ep in spec.mcp_bridge}
+    return {t.name: "http" if t.name in http else "mcp" if t.name in mcp else "stub"
+            for t in spec.exposes}
+
+
 def check_servable(config: AgentConfig) -> None:
     """Raise ValueError if ``config`` cannot be served on its own."""
     from heddle.config.selection import CUSTOM_HANDLER_HINT, skip_reason
@@ -38,7 +52,7 @@ class AgentRunner:
     def register(self, config: AgentConfig, config_path: str = "", port: int = 0,
                  host: str | None = None) -> None:
         spec = config.agent
-        bridge_names = {ep.tool_name for ep in spec.http_bridge}
+        kinds = bridge_types(spec)
         tools: list[dict[str, Any]] = []
         for t in spec.exposes:
             tools.append({
@@ -46,7 +60,7 @@ class AgentRunner:
                 "parameters": {pname: {"type": pdef.type, "description": pdef.description, "required": pdef.required}
                                for pname, pdef in t.parameters.items()},
                 "returns": {"type": t.returns.type, "description": t.returns.description},
-                "bridge_type": "http" if t.name in bridge_names else "none",
+                "bridge_type": kinds[t.name],
             })
         self._registry.register_agent(
             name=spec.name, version=spec.version, description=spec.description,
@@ -82,12 +96,12 @@ class AgentRunner:
     def dry_run(self, config_path: str | Path) -> dict[str, Any]:
         config = self.load(config_path)
         spec = config.agent
-        bridge_names = {ep.tool_name for ep in spec.http_bridge}
+        kinds = bridge_types(spec)
         return {
             "agent": spec.name, "version": spec.version,
             "description": spec.description, "trust_tier": spec.runtime.trust_tier,
             "tools": [{"name": t.name, "description": t.description,
-                       "bridge_type": "http" if t.name in bridge_names else "stub",
+                       "bridge_type": kinds[t.name],
                        "parameters": list(t.parameters.keys())} for t in spec.exposes],
             "consumes": [{"uri": c.uri, "tools": c.tools} for c in spec.consumes],
             "triggers": [{"type": tr.type, "schedule": tr.schedule} for tr in spec.triggers],

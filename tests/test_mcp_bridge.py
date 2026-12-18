@@ -596,3 +596,43 @@ def test_mesh_empty_after_skips_explains_why(tmp_path, monkeypatch):
     assert "No eligible agents" in result.output
     assert "daily-ops (custom handlers)" in result.output
     assert "No agent configs found" not in result.output
+
+
+# ── Bridge-type reporting ────────────────────────────────────────────
+
+def _shipped(name):
+    from pathlib import Path
+    return Path(__file__).resolve().parent.parent / "agents" / f"{name}.yaml"
+
+
+@pytest.mark.parametrize("agent,expected", [
+    ("playwright-browser", "mcp"),
+    ("prometheus-bridge", "http"),
+])
+def test_dry_run_and_registry_agree_on_bridge_type(tmp_path, agent, expected):
+    from heddle.mcp.registry import Registry
+    from heddle.runtime.engine import AgentRunner
+    reg = Registry(db_path=tmp_path / "r.db")
+    runner = AgentRunner(registry=reg)
+    path = _shipped(agent)
+    dry = {t["name"]: t["bridge_type"] for t in runner.dry_run(path)["tools"]}
+    assert dry and set(dry.values()) == {expected}
+
+    config = runner.load(path)
+    runner.register(config, config_path=str(path), port=9900)
+    stored = {t["name"]: t["bridge_type"] for t in reg.get_agent(config.agent.name)["tools"]}
+    assert stored == dry
+    reg.close()
+
+
+def test_tool_without_bridge_is_reported_as_stub_everywhere(tmp_path):
+    from heddle.mcp.registry import Registry
+    from heddle.runtime.engine import AgentRunner
+    cfg = tmp_path / "open.yaml"
+    cfg.write_text(OPEN_YAML)
+    reg = Registry(db_path=tmp_path / "r.db")
+    runner = AgentRunner(registry=reg)
+    assert [t["bridge_type"] for t in runner.dry_run(cfg)["tools"]] == ["stub"]
+    runner.register(runner.load(cfg), config_path=str(cfg), port=9901)
+    assert [t["bridge_type"] for t in reg.get_agent("open")["tools"]] == ["stub"]
+    reg.close()
