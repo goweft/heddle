@@ -477,3 +477,122 @@ def test_mesh_command_names_unserved_custom_handler_agents(tmp_path, monkeypatch
     assert result.exit_code == 0, result.output
     assert "Starting 1 agents" in result.output
     assert "Not served over HTTP" in result.output and "daily-ops" in result.output
+
+
+# ── One eligibility rule, every launcher ─────────────────────────────
+
+def _spec(tmp_path, yaml_text, fname):
+    from heddle.config.loader import load_agent_config
+    path = tmp_path / fname
+    path.write_text(yaml_text)
+    return load_agent_config(path).agent
+
+
+@pytest.mark.parametrize("yaml_name,fname,explicit,expected", [
+    ("open", "o.yaml", True, None),
+    ("open", "o.yaml", False, None),
+    ("pw", "p.yaml", True, None),
+    ("pw", "p.yaml", False, "isolated"),
+    ("daily-ops", "d.yaml", True, "custom handlers"),
+    ("daily-ops", "d.yaml", False, "custom handlers"),
+    ("gitea-bridge", "g.yaml", True, None),
+    ("gitea-bridge", "g.yaml", False, "disabled"),
+])
+def test_skip_reason_rule(tmp_path, yaml_name, fname, explicit, expected):
+    from heddle.config.selection import skip_reason
+    text = BROWSER_YAML if yaml_name == "pw" else OPEN_YAML.replace("name: open", f"name: {yaml_name}")
+    assert skip_reason(_spec(tmp_path, text, fname), explicit=explicit) == expected
+
+
+def _tmp_engine_registry(monkeypatch, tmp_path):
+    from heddle.runtime import engine
+    _Reg = engine.Registry
+    monkeypatch.setattr(engine, "Registry", lambda: _Reg(db_path=tmp_path / "run-reg.db"))
+    return engine
+
+
+def test_run_binds_loopback_by_default():
+    import inspect
+    from heddle.cli import cli
+    from heddle.runtime.engine import AgentRunner
+    host_opt = next(p for p in cli.commands["run"].params if p.name == "host")
+    assert host_opt.default == "127.0.0.1"
+    for fn in (AgentRunner.run, AgentRunner.run_agent):
+        assert inspect.signature(fn).parameters["host"].default == "127.0.0.1"
+
+
+def test_run_cli_refuses_custom_handler_agent(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+    from heddle.cli import cli
+    engine = _tmp_engine_registry(monkeypatch, tmp_path)
+    monkeypatch.setattr(engine.AgentRunner, "run",
+                        lambda *a, **k: pytest.fail("custom handler agent was served"))
+    cfg = tmp_path / "daily.yaml"
+    cfg.write_text(OPEN_YAML.replace("name: open", "name: daily-ops"))
+    result = CliRunner().invoke(cli, ["run", str(cfg)])
+    assert result.exit_code == 1
+    assert "custom handlers" in result.output
+
+
+def test_runner_refuses_custom_handler_agent_programmatically(tmp_path):
+    from heddle.mcp.registry import Registry
+    from heddle.runtime.engine import AgentRunner
+    cfg = tmp_path / "vram.yaml"
+    cfg.write_text(OPEN_YAML.replace("name: open", "name: vram-orchestrator"))
+    reg = Registry(db_path=tmp_path / "r.db")
+    runner = AgentRunner(registry=reg)
+    with pytest.raises(ValueError, match="custom handlers"):
+        runner.run_agent(cfg)
+    assert reg.get_agent("vram-orchestrator") is None
+    reg.close()
+
+
+def test_run_cli_warns_when_exposed_and_records_bind_host(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+    from heddle.cli import cli
+    engine = _tmp_engine_registry(monkeypatch, tmp_path)
+    monkeypatch.setattr(engine.AgentRunner, "run", lambda *a, **k: None)
+    cfg = tmp_path / "open.yaml"
+    cfg.write_text(OPEN_YAML)
+
+    quiet = CliRunner().invoke(cli, ["run", str(cfg)])
+    assert quiet.exit_code == 0, quiet.output
+    assert "Warning" not in quiet.output
+
+    loud = CliRunner().invoke(cli, ["run", str(cfg), "--host", "100.64.0.1"])
+    assert loud.exit_code == 0, loud.output
+    assert "Warning" in loud.output
+
+    from heddle.mcp.registry import Registry
+    reg = Registry(db_path=tmp_path / "run-reg.db")
+    assert reg.get_agent("open")["host"] == "100.64.0.1"
+    reg.close()
+
+
+@pytest.mark.parametrize("bind,recorded", [
+    ("127.0.0.1", "127.0.0.1"), ("100.64.0.1", "100.64.0.1"),
+    ("0.0.0.0", "localhost"), ("::", "localhost"),
+])
+def test_http_mesh_registry_records_bind_host(tmp_path, bind, recorded):
+    (tmp_path / "open.yaml").write_text(OPEN_YAML)
+    runner, reg = _runner(tmp_path)
+    runner.add(tmp_path / "open.yaml", port=9800)
+    runner.register_all(host=bind)
+    assert reg.get_agent("open")["host"] == recorded
+    reg.close()
+
+
+def test_mesh_empty_after_skips_explains_why(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+    from heddle.cli import cli
+    from heddle.runtime import multi
+    _Reg = multi.Registry
+    monkeypatch.setattr(multi, "Registry", lambda: _Reg(db_path=tmp_path / "reg.db"))
+    agents = tmp_path / "agents"
+    agents.mkdir()
+    (agents / "daily-ops.yaml").write_text(OPEN_YAML.replace("name: open", "name: daily-ops"))
+    result = CliRunner().invoke(cli, ["mesh", str(agents)])
+    assert result.exit_code == 1
+    assert "No eligible agents" in result.output
+    assert "daily-ops (custom handlers)" in result.output
+    assert "No agent configs found" not in result.output

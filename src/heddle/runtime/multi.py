@@ -52,13 +52,11 @@ class MultiAgentRunner:
         Python handlers that only the stdio mesh registers, so over HTTP
         it would serve stubs.
         """
-        from heddle.config.selection import CUSTOM_HANDLER_AGENTS
+        from heddle.config.selection import CUSTOM_HANDLER_HINT, skip_reason
 
         config = load_agent_config(config_path)
-        if config.agent.name in CUSTOM_HANDLER_AGENTS:
-            raise ValueError(
-                f"{config.agent.name} uses custom handlers and is not supported "
-                "by the HTTP mesh; it is served only by heddle-mesh (stdio)")
+        if skip_reason(config.agent, explicit=True):
+            raise ValueError(f"{config.agent.name} {CUSTOM_HANDLER_HINT}")
         return self._queue(config, config_path, port)
 
     def _queue(self, config: AgentConfig, config_path: str | Path,
@@ -90,21 +88,14 @@ class MultiAgentRunner:
         disabled agent can still be queued explicitly with ``add()``; a
         custom handler agent cannot.
         """
-        from heddle.config.selection import CUSTOM_HANDLER_AGENTS, DISABLED_AGENTS
+        from heddle.config.selection import skip_reason
 
         configs = discover_configs(directory)
         queued = 0
         for i, path in enumerate(configs):
             config = load_agent_config(path)
             spec = config.agent
-            if spec.runtime.isolated:
-                reason = "isolated"
-            elif spec.name in DISABLED_AGENTS:
-                reason = "disabled"
-            elif spec.name in CUSTOM_HANDLER_AGENTS:
-                reason = "custom handlers"
-            else:
-                reason = None
+            reason = skip_reason(spec, explicit=False)
             if reason:
                 logger.info("Skipping %s agent: %s", reason, spec.name)
                 self.skipped.append((spec.name, reason))
@@ -113,8 +104,8 @@ class MultiAgentRunner:
             queued += 1
         return queued
 
-    def register_all(self) -> None:
-        """Register all queued agents in the registry."""
+    def register_all(self, host: str = DEFAULT_HOST) -> None:
+        """Register all queued agents in the registry, recording ``host``."""
         from heddle.runtime.engine import AgentRunner
         runner = AgentRunner(registry=self._registry)
 
@@ -123,6 +114,7 @@ class MultiAgentRunner:
                 entry["config"],
                 config_path=entry["config_path"],
                 port=entry["port"],
+                host=host,
             )
 
     async def run_all(
@@ -134,7 +126,7 @@ class MultiAgentRunner:
 
         Each agent runs as an async task. Ctrl-C stops them all.
         """
-        self.register_all()
+        self.register_all(host=host)
 
         self._audit.log_agent_lifecycle(
             "heddle-mesh", "start",

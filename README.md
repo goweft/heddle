@@ -327,7 +327,7 @@ To expose a unified Heddle mesh to Claude Desktop (and optionally to [CAS](https
 
 | Command | Description |
 |:--------|:------------|
-| `heddle run <config>` | Run a single agent from YAML |
+| `heddle run <config>` | Run a single agent from YAML (binds `127.0.0.1`; `--host` to expose) |
 | `heddle validate <config>` | Validate a config without running it |
 | `heddle generate "<prompt>"` | Generate a config from natural language |
 | `heddle mesh <dir>` | Start all agents as a unified mesh |

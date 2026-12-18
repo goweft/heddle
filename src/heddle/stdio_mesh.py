@@ -48,7 +48,7 @@ def build_mesh(agents_dir: Path | None = None, only: set[str] | None = None):
     """
     from fastmcp import FastMCP
     from heddle.config.loader import load_agent_config, discover_configs
-    from heddle.config.selection import CUSTOM_HANDLER_AGENTS, DISABLED_AGENTS
+    from heddle.config.selection import CUSTOM_HANDLER_AGENTS, skip_reason
     from heddle.mcp.server import _register_http_tool, _register_passthrough_tool
     from heddle.mcp.remote_bridge import register_mcp_tool
     from heddle.mcp.pipeline import ToolPolicy, guard, schema_for
@@ -62,10 +62,6 @@ def build_mesh(agents_dir: Path | None = None, only: set[str] | None = None):
     _project_root = Path(__file__).resolve().parent.parent.parent
     AGENTS_DIR = Path(agents_dir) if agents_dir else Path(os.environ.get(
         "HEDDLE_AGENTS_DIR", str(_project_root / "agents")))
-
-    # Agents to exclude from HTTP bridge loading: disabled configs, plus
-    # custom handler agents (registered below instead).
-    EXCLUDE = DISABLED_AGENTS | CUSTOM_HANDLER_AGENTS
 
     only = set(only) if only else None
     if only:
@@ -152,12 +148,13 @@ def build_mesh(agents_dir: Path | None = None, only: set[str] | None = None):
             if only is not None:
                 if name not in only:
                     continue
-            elif name in EXCLUDE:
-                logging.info(f"Skipping: {name}")
-                continue
-            elif config.agent.runtime.isolated:
-                logging.info(f"Skipping isolated agent: {name} (serve with --only {name})")
-                continue
+            else:
+                # Custom handler agents are skipped here and registered below.
+                reason = skip_reason(config.agent, explicit=False)
+                if reason:
+                    hint = f" (serve with --only {name})" if reason == "isolated" else ""
+                    logging.info(f"Skipping {reason} agent: {name}{hint}")
+                    continue
 
             spec = config.agent
             trust, validator, rate_limiter, escalation = _enforcement_stack(spec)

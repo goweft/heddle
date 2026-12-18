@@ -29,25 +29,42 @@ def cli():
     """Heddle -- The WEFT Agent & MCP Mesh Runtime."""
 
 
+def _warn_if_exposed(host: str) -> None:
+    from heddle.security.netguard import is_loopback
+    if not is_loopback(host):
+        console.print(
+            f"[bold yellow]Warning:[/] binding to {host}. Heddle agents have no "
+            "client authentication: anyone who can reach this address can call "
+            "their tools, including tools that use brokered credentials.")
+
+
 # ── Phase 1: Core commands ───────────────────────────────────────────
 
 @cli.command()
 @click.argument("config_path", type=click.Path(exists=True))
-@click.option("--host", default="0.0.0.0", help="Bind address")
+@click.option("--host", default="127.0.0.1", show_default=True,
+              help="Bind address. Agents have no client authentication; "
+                   "only bind beyond loopback on a network you trust.")
 @click.option("--port", default=8200, type=int, help="Port for MCP server")
 @click.option("--transport", default="streamable-http",
               type=click.Choice(["streamable-http", "sse", "stdio"]), help="MCP transport")
 def run(config_path: str, host: str, port: int, transport: str):
     """Run an agent from a YAML config file."""
-    from heddle.runtime.engine import AgentRunner
+    from heddle.runtime.engine import AgentRunner, check_servable
     runner = AgentRunner()
     config = runner.load(config_path)
+    try:
+        check_servable(config)
+    except ValueError as exc:
+        console.print(f"[bold red]Cannot run:[/] {exc}")
+        sys.exit(1)
+    _warn_if_exposed(host)
     spec = config.agent
     console.print(f"\n[bold cyan]Heddle[/] Starting agent [bold]{spec.name}[/] v{spec.version}")
     console.print(f"  Tools: {len(spec.exposes)} exposed, {len(spec.consumes)} consumed")
     console.print(f"  Trust tier: {spec.runtime.trust_tier}")
     console.print(f"  Endpoint: http://{host}:{port}/mcp\n")
-    runner.register(config, config_path=config_path, port=port)
+    runner.register(config, config_path=config_path, port=port, host=host)
     runner.run(config, host=host, port=port, transport=transport)
 
 
@@ -427,16 +444,16 @@ def mesh(agents_dir: str, host: str, base_port: int, transport: str):
       heddle mesh agents/            # starts all .yaml configs on 127.0.0.1
       heddle mesh agents/ --base-port 8300
     """
-    from heddle.runtime.multi import MultiAgentRunner, is_loopback
-    if not is_loopback(host):
-        console.print(
-            f"[bold yellow]Warning:[/] binding to {host}. Heddle agents have no "
-            "client authentication: anyone who can reach this address can call "
-            "their tools, including tools that use brokered credentials.")
+    from heddle.runtime.multi import MultiAgentRunner
+    _warn_if_exposed(host)
     runner = MultiAgentRunner()
     count = runner.add_directory(agents_dir, base_port=base_port)
     if count == 0:
-        console.print(f"[yellow]No agent configs found in {agents_dir}[/]")
+        if runner.skipped:
+            listed = ", ".join(f"{name} ({reason})" for name, reason in runner.skipped)
+            console.print(f"[yellow]No eligible agents in {agents_dir}.[/] Skipped: {listed}")
+        else:
+            console.print(f"[yellow]No agent configs found in {agents_dir}[/]")
         sys.exit(1)
     console.print(f"\n[bold cyan]Heddle Mesh[/] Starting {count} agents")
     for entry in runner._agents:

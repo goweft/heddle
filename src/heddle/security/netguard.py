@@ -103,3 +103,18 @@ def is_loopback(host: str) -> bool:
         return ipaddress.ip_address(host.strip("[]")).is_loopback
     except ValueError:
         return False
+
+
+_WILDCARD_HOSTS = {"", "0.0.0.0", "::", "[::]"}
+
+
+def advertised_host(bind_host: str | None) -> str:
+    """The host to record for a server bound to ``bind_host``.
+
+    A wildcard bind is not an address a client can dial, so it is recorded
+    as ``localhost``; any specific address (loopback, a VPN interface) is
+    recorded as given.
+    """
+    if bind_host is None or bind_host in _WILDCARD_HOSTS:
+        return "localhost"
+    return bind_host
