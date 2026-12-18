@@ -44,7 +44,8 @@ _PY_TYPES = {
 def build_mcp_server(config: AgentConfig) -> FastMCP:
     """Build a FastMCP server from an AgentConfig."""
     spec = config.agent
-    mcp = FastMCP(name=f"heddle-{spec.name}")
+    from heddle.mcp.client import upstream_lifespan
+    mcp = FastMCP(name=f"heddle-{spec.name}", lifespan=upstream_lifespan({spec.name}))
 
     # Initialize security components
     trust = TrustEnforcer(spec.name, spec.runtime.trust_tier)

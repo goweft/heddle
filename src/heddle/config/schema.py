@@ -115,8 +115,10 @@ class McpUpstream(_StrictBase):
 
     The child opens no port, so its tools are reachable only through the
     agent's policy pipeline. ``command`` and ``args`` are an argument
-    vector, never a shell string. The child's environment is PATH, HOME
-    and the variables named below -- not Heddle's whole environment.
+    vector, never a shell string. Heddle passes the child PATH, HOME and
+    the variables named below; the MCP client library adds a fixed baseline
+    of session variables (USER, LOGNAME, SHELL and similar). Nothing else
+    from Heddle's environment reaches the child.
     """
     command: str = Field(..., min_length=1, description="Program to run, resolved on PATH")
     args: list[str] = Field(default_factory=list, description="Arguments, one per item (no shell)")

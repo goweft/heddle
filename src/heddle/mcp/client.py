@@ -16,6 +16,7 @@ this module only moves calls.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 from typing import Any, Callable
@@ -132,16 +133,22 @@ def get_session(agent_name: str, uri: str) -> RemoteMCPSession:
     return _sessions[key]
 
 
-# The child always gets these when set; everything else must be named.
+# Heddle always passes these when set; everything else must be named.
 _BASE_CHILD_ENV = ("PATH", "HOME")
 
 
 def upstream_env(upstream: Any) -> dict[str, str]:
-    """Environment for an ``mcp_upstreams`` child process.
+    """The environment Heddle hands to an ``mcp_upstreams`` child process.
 
-    PATH, HOME, and the variables the config names. Raises ConfigError if
-    a ``required_env`` variable is unset or empty, so an upstream never
-    starts without a setting its operator declared essential.
+    PATH, HOME, and the variables the config names. The MCP client library
+    adds its own fixed baseline of session variables on top (USER, LOGNAME,
+    SHELL and similar), and a runtime may set a few of its own (TERM,
+    LC_CTYPE). Nothing else from Heddle's environment reaches the child;
+    tests check the child's effective environment, not just this dict.
+
+    Raises ConfigError if a ``required_env`` variable is unset or empty,
+    so an upstream never starts without a setting its operator declared
+    essential.
     """
     from heddle.config.loader import ConfigError
     missing = [name for name in upstream.required_env if not os.environ.get(name)]
@@ -171,12 +178,83 @@ def get_upstream_session(agent_name: str, name: str, upstream: Any) -> RemoteMCP
     Required environment is checked here, when the agent is built, not
     on the first call.
     """
+    upstream_env(upstream)  # every build, cached session or not
     label = f"stdio:{name}"
     key = (agent_name, label)
-    if key not in _sessions:
-        upstream_env(upstream)
-        _sessions[key] = RemoteMCPSession(label, client_factory=_stdio_client_factory(upstream))
-    return _sessions[key]
+    fingerprint = _fingerprint(upstream)
+    session = _sessions.get(key)
+    if session is not None and getattr(session, "fingerprint", None) != fingerprint:
+        logger.info("Upstream %s for %s changed; replacing its session", name, agent_name)
+        _retire(agent_name, session)
+        session = None
+    if session is None:
+        session = RemoteMCPSession(label, client_factory=_stdio_client_factory(upstream))
+        session.fingerprint = fingerprint
+        _sessions[key] = session
+    return session
+
+
+def _fingerprint(upstream: Any) -> tuple:
+    """Everything that decides which process an upstream session talks to."""
+    return (upstream.command, tuple(upstream.args),
+            tuple(upstream.env_passthrough), tuple(upstream.required_env))
+
+
+# Sessions replaced while connected and not yet closed: (agent name, session).
+_retired: list[tuple[str, RemoteMCPSession]] = []
+_closing: set[Any] = set()
+
+
+def _retire(agent_name: str, session: RemoteMCPSession) -> None:
+    """Close a replaced session now if a loop is running, else at shutdown."""
+    if not session.connected:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _retired.append((agent_name, session))
+        return
+    task = loop.create_task(session.close())
+    _closing.add(task)
+    task.add_done_callback(_closing.discard)
+
+
+async def close_sessions(agent_names: set[str] | None = None) -> None:
+    """Close upstream sessions (and so stop stdio children) for these agents.
+
+    ``None`` closes every session in the process. Sessions stay registered
+    and reconnect on the next call, so this is safe to call more than once.
+    """
+    targets = [s for (agent, _), s in list(_sessions.items())
+               if agent_names is None or agent in agent_names]
+    keep: list[tuple[str, RemoteMCPSession]] = []
+    for agent, session in _retired:
+        if agent_names is None or agent in agent_names:
+            targets.append(session)
+        else:
+            keep.append((agent, session))
+    _retired[:] = keep
+    for session in targets:
+        try:
+            await session.close()
+        except Exception as exc:  # shutdown must not stop at the first failure
+            logger.warning("Error closing MCP session %s: %s", session.uri, exc)
+
+
+def upstream_lifespan(agent_names: set[str] | None = None) -> Callable[[Any], Any]:
+    """A server lifespan that closes these agents' upstream sessions on shutdown.
+
+    Passed to FastMCP so a graceful stop ends stdio children explicitly.
+    An abrupt stop (SIGKILL) cannot run this; then the child's stdin
+    closes and it is expected to exit on end-of-input.
+    """
+    @contextlib.asynccontextmanager
+    async def lifespan(_server: Any = None):
+        try:
+            yield {}
+        finally:
+            await close_sessions(agent_names)
+    return lifespan
 
 
 class HeddleMCPClient:

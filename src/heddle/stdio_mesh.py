@@ -70,7 +70,9 @@ def build_mesh(agents_dir: Path | None = None, only: set[str] | None = None):
             raise SystemExit(
                 f"heddle-mesh --only: agent(s) {sorted(custom)} use custom handlers "
                 "and are served only by the unified mesh (run heddle-mesh without --only)")
-    unified = FastMCP(name="heddle-mesh" if not only else "heddle-" + "-".join(sorted(only)))
+    from heddle.mcp.client import upstream_lifespan
+    unified = FastMCP(name="heddle-mesh" if not only else "heddle-" + "-".join(sorted(only)),
+                      lifespan=upstream_lifespan(None))
     audit = get_audit_logger()
     broker = get_credential_broker()
 

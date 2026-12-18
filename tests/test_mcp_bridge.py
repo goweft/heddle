@@ -766,3 +766,167 @@ def test_browser_agent_refuses_to_build_without_block_list(monkeypatch):
     monkeypatch.setenv("PLAYWRIGHT_MCP_BLOCKED_ORIGINS", "http://localhost:*")
     build_mcp_server(config)  # builds; the child is not started until a call
     assert not mcp_client._sessions[("playwright-browser", "stdio:playwright")].connected
+
+
+# ── Upstream sessions: cache, effective environment, lifecycle ───────
+
+@pytest.fixture
+def fresh_sessions(monkeypatch):
+    from heddle.mcp import client as mcp_client
+    monkeypatch.setattr(mcp_client, "_sessions", {})
+    monkeypatch.setattr(mcp_client, "_retired", [])
+    return mcp_client
+
+
+def _upstream(**fields):
+    return validate_config(_up_cfg(upstreams={"fake": fields})).agent.mcp_upstreams["fake"]
+
+
+async def _gone(pid, seconds=5.0):
+    import asyncio, os
+    for _ in range(int(seconds * 10)):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        await asyncio.sleep(0.1)
+    return False
+
+
+def _fake_child(tmp_path, **extra):
+    import sys
+    script = tmp_path / "fake_upstream.py"
+    script.write_text(FAKE_UPSTREAM)
+    return _upstream(command=sys.executable, args=[str(script)], **extra)
+
+
+def test_required_env_is_rechecked_when_the_session_is_cached(fresh_sessions, monkeypatch):
+    monkeypatch.setenv("NEEDED", "yes")
+    up = _upstream(command="fake-mcp", required_env=["NEEDED"])
+    first = fresh_sessions.get_upstream_session("pw", "fake", up)
+    assert fresh_sessions.get_upstream_session("pw", "fake", up) is first
+    monkeypatch.delenv("NEEDED")
+    with pytest.raises(ConfigError, match="NEEDED"):
+        fresh_sessions.get_upstream_session("pw", "fake", up)
+
+
+def test_changed_upstream_config_is_not_served_from_cache(fresh_sessions, monkeypatch):
+    old = fresh_sessions.get_upstream_session("pw", "fake", _upstream(command="fake-mcp"))
+    changed = _upstream(command="other-mcp", required_env=["NEW_NEEDED"])
+    monkeypatch.delenv("NEW_NEEDED", raising=False)
+    with pytest.raises(ConfigError, match="NEW_NEEDED"):
+        fresh_sessions.get_upstream_session("pw", "fake", changed)
+    monkeypatch.setenv("NEW_NEEDED", "1")
+    new = fresh_sessions.get_upstream_session("pw", "fake", changed)
+    assert new is not old
+    assert fresh_sessions.get_upstream_session("pw", "fake", changed) is new
+    for field in ({"args": ["--x"]}, {"env_passthrough": ["A"]}):
+        variant = _upstream(command="other-mcp", required_env=["NEW_NEEDED"], **field)
+        replaced = fresh_sessions.get_upstream_session("pw", "fake", variant)
+        assert replaced is not new
+        new = replaced
+
+
+async def test_replacing_a_running_upstream_stops_the_old_child(fresh_sessions, tmp_path):
+    import json
+    up = _fake_child(tmp_path)
+    old = fresh_sessions.get_upstream_session("pw", "fake", up)
+    old_pid = json.loads((await old.call("bump"))[0].text)["pid"]
+    changed = up.model_copy(update={"args": [*up.args, "--changed"]})
+    new = fresh_sessions.get_upstream_session("pw", "fake", changed)
+    assert new is not old
+    assert await _gone(old_pid), "replaced upstream child is still running"
+    new_pid = json.loads((await new.call("bump"))[0].text)["pid"]
+    assert new_pid != old_pid
+    await fresh_sessions.close_sessions()
+    assert await _gone(new_pid)
+
+
+async def test_effective_child_environment_matches_the_documented_set(
+        fresh_sessions, tmp_path, monkeypatch):
+    import json
+    from mcp.client.stdio import get_default_environment
+    monkeypatch.setenv("HEDDLE_TEST_SECRET", "s3cret")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "nope")
+    monkeypatch.setenv("PASS_ME", "1")
+    up = _fake_child(tmp_path, env_passthrough=["PASS_ME"])
+    session = fresh_sessions.get_upstream_session("pw", "fake", up)
+    seen = set(json.loads((await session.call("bump"))[0].text)["env"])
+    await fresh_sessions.close_sessions()
+    declared = {"PATH", "HOME", "PASS_ME"}
+    library_baseline = set(get_default_environment())
+    runtime_set = {"TERM", "LC_CTYPE"}          # set by the terminal layer / Python itself
+    assert declared <= seen
+    assert seen <= declared | library_baseline | runtime_set, sorted(
+        seen - declared - library_baseline - runtime_set)
+
+
+async def test_lifespan_closes_only_its_own_agents_upstreams(fresh_sessions, tmp_path):
+    import json
+    up = _fake_child(tmp_path)
+    mine = fresh_sessions.get_upstream_session("pw", "fake", up)
+    other = fresh_sessions.get_upstream_session("other-agent", "fake", up)
+    async with fresh_sessions.upstream_lifespan({"pw"})(None):
+        mine_pid = json.loads((await mine.call("bump"))[0].text)["pid"]
+        other_pid = json.loads((await other.call("bump"))[0].text)["pid"]
+    assert await _gone(mine_pid), "lifespan exit left its upstream child running"
+    assert other.connected and not await _gone(other_pid, seconds=0.5)
+    await fresh_sessions.close_sessions()
+    assert await _gone(other_pid)
+
+
+async def test_server_shutdown_stops_the_upstream_child(fresh_sessions, tmp_path, monkeypatch):
+    import json, sys
+    from fastmcp import Client
+    from heddle.mcp.server import build_mcp_server
+    from heddle.security.audit import AuditLogger
+    # keep this test's tool call out of the real audit log
+    monkeypatch.setattr("heddle.mcp.server.get_audit_logger",
+                        lambda: AuditLogger(tmp_path / "audit"))
+    script = tmp_path / "fake_upstream.py"
+    script.write_text(FAKE_UPSTREAM)
+    config = validate_config({"agent": {
+        "name": "lifecycle-agent",
+        "exposes": [{"name": "bump", "access": "read"}],
+        "mcp_upstreams": {"fake": {"command": sys.executable, "args": [str(script)]}},
+        "mcp_bridge": [{"tool_name": "bump", "upstream": "fake"}],
+        "runtime": {"trust_tier": 1},
+    }})
+    server = build_mcp_server(config)
+    async with Client(server) as c:
+        result = await c.call_tool("bump", {})
+        pid = json.loads(result.content[0].text)["pid"]
+    assert await _gone(pid), "server shutdown left the upstream child running"
+
+
+PARENT = """
+import asyncio, json, sys
+from heddle.config.schema import McpUpstream
+from heddle.mcp import client
+
+async def main():
+    up = McpUpstream(command=sys.executable, args=[sys.argv[1]])
+    session = client.get_upstream_session("pw", "fake", up)
+    print(json.loads((await session.call("bump"))[0].text)["pid"], flush=True)
+    await asyncio.sleep(120)
+
+asyncio.run(main())
+"""
+
+
+async def test_upstream_child_exits_when_heddle_is_killed(tmp_path):
+    import signal, subprocess, sys
+    child_script = tmp_path / "fake_upstream.py"
+    child_script.write_text(FAKE_UPSTREAM)
+    parent_script = tmp_path / "parent.py"
+    parent_script.write_text(PARENT)
+    parent = subprocess.Popen([sys.executable, str(parent_script), str(child_script)],
+                              stdout=subprocess.PIPE, text=True)
+    try:
+        child_pid = int(parent.stdout.readline().strip())
+        parent.send_signal(signal.SIGKILL)
+        parent.wait(timeout=5)
+        assert await _gone(child_pid), "upstream child outlived a killed Heddle process"
+    finally:
+        if parent.poll() is None:
+            parent.kill()

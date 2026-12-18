@@ -273,9 +273,13 @@ What this does and does not give you:
 - **The upstream has no port.** Heddle starts `playwright-mcp` as a child
   process and talks to it over stdio (`mcp_upstreams` in the config), so the
   upstream's other tools, including code execution, are not reachable by
-  anything else on the machine. The child gets `PATH`, `HOME` and the
-  variables the config names, not Heddle's environment. Install it with
-  `npm install @playwright/mcp` and put `playwright-mcp` on `PATH`.
+  anything else on the machine. Heddle passes the child `PATH`, `HOME` and
+  the variables the config names; the MCP client library adds a fixed
+  baseline of session variables (`USER`, `LOGNAME`, `SHELL` and similar).
+  Nothing else from Heddle's environment reaches it. A graceful stop closes
+  the child explicitly; if Heddle is killed, the child exits when its input
+  closes. Install it with `npm install @playwright/mcp` and put
+  `playwright-mcp` on `PATH`.
 - **`PLAYWRIGHT_MCP_BLOCKED_ORIGINS` is required.** Set it to the origins the
   browser must never request (this host, your LAN, VPN addresses). Heddle's
   URL guard checks the address a caller asks for, not redirects, so this
