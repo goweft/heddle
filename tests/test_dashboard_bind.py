@@ -27,8 +27,8 @@ def test_dashboard_positional_port_still_works(captured):
 
 def test_dashboard_warns_when_exposed(captured, capsys):
     dash, calls = captured
-    dash.main(["8300", "--host", "100.64.0.1"])
-    assert calls == {"host": "100.64.0.1", "port": 8300}
+    dash.main(["8300", "--host", "192.0.2.10"])
+    assert calls == {"host": "192.0.2.10", "port": 8300}
     assert "no authentication" in capsys.readouterr().err
 
 

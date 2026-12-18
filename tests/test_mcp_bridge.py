@@ -559,18 +559,18 @@ def test_run_cli_warns_when_exposed_and_records_bind_host(tmp_path, monkeypatch)
     assert quiet.exit_code == 0, quiet.output
     assert "Warning" not in quiet.output
 
-    loud = CliRunner().invoke(cli, ["run", str(cfg), "--host", "100.64.0.1"])
+    loud = CliRunner().invoke(cli, ["run", str(cfg), "--host", "192.0.2.10"])
     assert loud.exit_code == 0, loud.output
     assert "Warning" in loud.output
 
     from heddle.mcp.registry import Registry
     reg = Registry(db_path=tmp_path / "run-reg.db")
-    assert reg.get_agent("open")["host"] == "100.64.0.1"
+    assert reg.get_agent("open")["host"] == "192.0.2.10"
     reg.close()
 
 
 @pytest.mark.parametrize("bind,recorded", [
-    ("127.0.0.1", "127.0.0.1"), ("100.64.0.1", "100.64.0.1"),
+    ("127.0.0.1", "127.0.0.1"), ("192.0.2.10", "192.0.2.10"),
     ("0.0.0.0", "localhost"), ("::", "localhost"),
 ])
 def test_http_mesh_registry_records_bind_host(tmp_path, bind, recorded):
