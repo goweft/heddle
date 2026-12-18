@@ -258,6 +258,28 @@ network you trust. Agents marked `runtime.isolated` are not started here,
 and neither are custom handler agents (`daily-ops`, `vram-orchestrator`),
 which are served only by `heddle-mesh`.
 
+### Browser agent (Playwright MCP)
+
+`agents/playwright-browser.yaml` bridges a read-only subset of an upstream
+Playwright MCP server. It is `runtime.isolated`, so serve it on its own:
+
+```bash
+heddle-mesh --only playwright-browser                 # stdio
+heddle run agents/playwright-browser.yaml --port 8932 # HTTP
+```
+
+What this does and does not give you:
+
+- **One shared browser per Heddle process.** Heddle cannot tell callers
+  apart, so every conversation served by one process sees the same page,
+  cookies and storage. `browser_close` discards that state; run the upstream
+  with `--isolated` and a short `--idle-timeout` so an idle browser is
+  closed for you.
+- **The read-only filter applies only to calls made through Heddle.** The
+  upstream still serves its full tool set, including code execution, to
+  anything that can reach its port directly. Keep it on loopback and treat
+  local access to that port as trusted ([#3](https://github.com/goweft/heddle/issues/3)).
+
 ### Security operations
 
 ```bash
