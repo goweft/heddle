@@ -270,15 +270,28 @@ heddle run agents/playwright-browser.yaml --port 8932 # HTTP
 
 What this does and does not give you:
 
+- **The upstream has no port.** Heddle starts `playwright-mcp` as a child
+  process and talks to it over stdio (`mcp_upstreams` in the config), so the
+  upstream's other tools, including code execution, are not reachable by
+  anything else on the machine. The child gets `PATH`, `HOME` and the
+  variables the config names, not Heddle's environment. Install it with
+  `npm install @playwright/mcp` and put `playwright-mcp` on `PATH`.
+- **`PLAYWRIGHT_MCP_BLOCKED_ORIGINS` is required.** Set it to the origins the
+  browser must never request (this host, your LAN, VPN addresses). Heddle's
+  URL guard checks the address a caller asks for, not redirects, so this
+  list is the second layer; the agent refuses to start without it.
 - **One shared browser per Heddle process.** Heddle cannot tell callers
   apart, so every conversation served by one process sees the same page,
-  cookies and storage. `browser_close` discards that state; run the upstream
-  with `--isolated` and a short `--idle-timeout` so an idle browser is
-  closed for you.
-- **The read-only filter applies only to calls made through Heddle.** The
-  upstream still serves its full tool set, including code execution, to
-  anything that can reach its port directly. Keep it on loopback and treat
-  local access to that port as trusted ([#3](https://github.com/goweft/heddle/issues/3)).
+  cookies and storage. `browser_close` discards that state, and the
+  upstream closes an idle browser after 15 minutes.
+- **Snapshots are written to disk.** The upstream saves page snapshots under
+  `.playwright-mcp/` in Heddle's working directory; set
+  `PLAYWRIGHT_MCP_OUTPUT_DIR` to move them.
+- **`uri` bridges are weaker.** An `mcp_bridge` entry can instead point at an
+  MCP server that is already listening. Then the read-only filter applies
+  only to calls made through Heddle: anything that can reach that address
+  gets the upstream's full tool set
+  ([#3](https://github.com/goweft/heddle/issues/3)).
 
 ### Security operations
 

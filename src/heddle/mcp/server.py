@@ -72,7 +72,8 @@ def build_mcp_server(config: AgentConfig) -> FastMCP:
         elif tool.name in mcp_map:
             from heddle.mcp.remote_bridge import register_mcp_tool
             register_mcp_tool(mcp, tool, mcp_map[tool.name], spec.name, trust, audit,
-                              validator, rate_limiter, escalation)
+                              validator, rate_limiter, escalation,
+                              upstreams=spec.mcp_upstreams)
         else:
             _register_passthrough_tool(mcp, tool, spec.name, audit)
 

@@ -68,6 +68,15 @@ def validate_config(data: dict, source: str = "<unknown>") -> AgentConfig:
                 f"a tool is backed by exactly one http_bridge or mcp_bridge entry."
             )
         seen_mcp.add(mep.tool_name)
+        if bool(mep.uri) == bool(mep.upstream):
+            raise ConfigError(
+                f"mcp_bridge '{mep.tool_name}': set exactly one of 'uri' or 'upstream'."
+            )
+        if mep.upstream and mep.upstream not in config.agent.mcp_upstreams:
+            raise ConfigError(
+                f"mcp_bridge '{mep.tool_name}': upstream '{mep.upstream}' is not "
+                f"declared in mcp_upstreams. Available: {sorted(config.agent.mcp_upstreams)}"
+            )
         declared = set(exposed[mep.tool_name].parameters)
         unknown = [p for p in mep.url_params if p not in declared]
         if unknown:
@@ -81,6 +90,13 @@ def validate_config(data: dict, source: str = "<unknown>") -> AgentConfig:
                 f"mcp_bridge '{mep.tool_name}': fixed_args {overlap} are also "
                 f"declared parameters; a fixed argument cannot be caller-settable."
             )
+
+    # A generated config must not be able to start a local program.
+    if source == "<generated>" and config.agent.mcp_upstreams:
+        raise ConfigError(
+            "Generated configs may not declare mcp_upstreams: they start local "
+            "programs. Add one by hand after review."
+        )
 
     # Access mode vs trust tier validation
     for tool in config.agent.exposes:

@@ -636,3 +636,133 @@ def test_tool_without_bridge_is_reported_as_stub_everywhere(tmp_path):
     runner.register(runner.load(cfg), config_path=str(cfg), port=9901)
     assert [t["bridge_type"] for t in reg.get_agent("open")["tools"]] == ["stub"]
     reg.close()
+
+
+# ── mcp_upstreams: child-process upstreams over stdio ────────────────
+
+def _up_cfg(bridge=None, upstreams=None):
+    return _cfg(
+        mcp_bridge=[bridge or {"tool_name": "nav", "upstream": "fake"}],
+        mcp_upstreams=upstreams if upstreams is not None else {"fake": {"command": "fake-mcp"}},
+    )
+
+
+def test_schema_accepts_stdio_upstream():
+    spec = validate_config(_up_cfg()).agent
+    assert spec.mcp_bridge[0].uri is None and spec.mcp_bridge[0].upstream == "fake"
+    assert spec.mcp_upstreams["fake"].args == []
+
+
+@pytest.mark.parametrize("bridge,match", [
+    ({"tool_name": "nav", "upstream": "fake", "uri": "http://x/mcp"}, "exactly one"),
+    ({"tool_name": "nav"}, "exactly one"),
+    ({"tool_name": "nav", "upstream": "other"}, "not declared in mcp_upstreams"),
+])
+def test_loader_rejects_bad_upstream_reference(bridge, match):
+    with pytest.raises(ConfigError, match=match):
+        validate_config(_up_cfg(bridge=bridge))
+
+
+def test_schema_rejects_shell_string_shaped_upstream():
+    with pytest.raises(ConfigError):
+        validate_config(_up_cfg(upstreams={"fake": {"command": "fake-mcp", "shell": True}}))
+    with pytest.raises(ConfigError):
+        validate_config(_up_cfg(upstreams={"fake": {"command": "fake-mcp", "args": "--a --b"}}))
+
+
+def test_generated_config_may_not_declare_upstreams():
+    validate_config(_up_cfg())  # fine when written by hand
+    with pytest.raises(ConfigError, match="Generated configs may not declare mcp_upstreams"):
+        validate_config(_up_cfg(), source="<generated>")
+
+
+def test_upstream_env_is_minimal_and_enforces_required(monkeypatch):
+    from heddle.mcp.client import upstream_env
+    monkeypatch.setenv("HEDDLE_TEST_SECRET", "s3cret")
+    monkeypatch.setenv("PASS_ME", "1")
+    monkeypatch.setenv("NEEDED", "yes")
+    up = validate_config(_up_cfg(upstreams={"fake": {
+        "command": "fake-mcp", "env_passthrough": ["PASS_ME", "NOT_SET"],
+        "required_env": ["NEEDED"]}})).agent.mcp_upstreams["fake"]
+    env = upstream_env(up)
+    assert set(env) <= {"PATH", "HOME", "PASS_ME", "NEEDED"}
+    assert env["PASS_ME"] == "1" and env["NEEDED"] == "yes"
+    monkeypatch.setenv("NEEDED", "")
+    with pytest.raises(ConfigError, match="NEEDED"):
+        upstream_env(up)
+
+
+FAKE_UPSTREAM = """
+import json, os
+from fastmcp import FastMCP
+
+mcp = FastMCP("fake-upstream")
+state = {"n": 0}
+
+@mcp.tool()
+def bump() -> str:
+    state["n"] += 1
+    return json.dumps({"n": state["n"], "pid": os.getpid(), "env": sorted(os.environ)})
+
+mcp.run()
+"""
+
+
+async def test_stdio_upstream_runs_as_child_keeps_state_and_exits(tmp_path, monkeypatch):
+    import asyncio, json, os, sys
+    from heddle.mcp import client as mcp_client
+    monkeypatch.setattr(mcp_client, "_sessions", {})
+    monkeypatch.setenv("HEDDLE_TEST_SECRET", "s3cret")
+    monkeypatch.setenv("PASS_ME", "1")
+    script = tmp_path / "fake_upstream.py"
+    script.write_text(FAKE_UPSTREAM)
+    up = validate_config(_up_cfg(upstreams={"fake": {
+        "command": sys.executable, "args": [str(script)],
+        "env_passthrough": ["PASS_ME"]}})).agent.mcp_upstreams["fake"]
+
+    session = mcp_client.get_upstream_session("pw", "fake", up)
+    assert mcp_client.get_upstream_session("pw", "fake", up) is session
+    assert not session.connected  # lazy: no child until the first call
+
+    first = json.loads((await session.call("bump"))[0].text)
+    second = json.loads((await session.call("bump"))[0].text)
+    assert (first["n"], second["n"]) == (1, 2)          # one process, state kept
+    assert first["pid"] == second["pid"] != os.getpid()
+    assert "PASS_ME" in first["env"]
+    assert "HEDDLE_TEST_SECRET" not in first["env"]     # Heddle's env is not inherited
+
+    await session.close()
+    for _ in range(50):
+        try:
+            os.kill(first["pid"], 0)
+        except ProcessLookupError:
+            break
+        await asyncio.sleep(0.1)
+    else:
+        pytest.fail("upstream child still running after the session closed")
+
+
+def test_shipped_browser_config_uses_a_portless_upstream():
+    text = _shipped("playwright-browser").read_text()
+    assert "8931" not in text and "uri:" not in text
+    from heddle.config.loader import load_agent_config
+    spec = load_agent_config(_shipped("playwright-browser")).agent
+    assert all(ep.upstream == "playwright" and ep.uri is None for ep in spec.mcp_bridge)
+    up = spec.mcp_upstreams["playwright"]
+    assert "--port" not in up.args and "--host" not in up.args
+    assert "--isolated" in up.args
+    assert up.required_env == ["PLAYWRIGHT_MCP_BLOCKED_ORIGINS"]
+
+
+def test_browser_agent_refuses_to_build_without_block_list(monkeypatch):
+    from heddle.config.loader import load_agent_config
+    from heddle.mcp import client as mcp_client
+    from heddle.mcp.server import build_mcp_server
+    monkeypatch.setattr(mcp_client, "_sessions", {})
+    config = load_agent_config(_shipped("playwright-browser"))
+    monkeypatch.delenv("PLAYWRIGHT_MCP_BLOCKED_ORIGINS", raising=False)
+    with pytest.raises(ConfigError, match="PLAYWRIGHT_MCP_BLOCKED_ORIGINS"):
+        build_mcp_server(config)
+    monkeypatch.setenv("PLAYWRIGHT_MCP_BLOCKED_ORIGINS", "http://localhost:*")
+    build_mcp_server(config)  # builds; the child is not started until a call
+    assert not mcp_client._sessions[("playwright-browser", "stdio:playwright")].connected

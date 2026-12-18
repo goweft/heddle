@@ -64,8 +64,13 @@ def run(config_path: str, host: str, port: int, transport: str):
     console.print(f"  Tools: {len(spec.exposes)} exposed, {len(spec.consumes)} consumed")
     console.print(f"  Trust tier: {spec.runtime.trust_tier}")
     console.print(f"  Endpoint: http://{host}:{port}/mcp\n")
+    from heddle.config.loader import ConfigError
     runner.register(config, config_path=config_path, port=port, host=host)
-    runner.run(config, host=host, port=port, transport=transport)
+    try:
+        runner.run(config, host=host, port=port, transport=transport)
+    except ConfigError as exc:
+        console.print(f"[bold red]Cannot run:[/] {exc}")
+        sys.exit(1)
 
 
 @cli.command()

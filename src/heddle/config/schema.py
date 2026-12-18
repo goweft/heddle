@@ -110,10 +110,35 @@ class HttpEndpoint(_StrictBase):
     response_path: str | None = None
 
 
+class McpUpstream(_StrictBase):
+    """An upstream MCP server Heddle starts as a child process (stdio).
+
+    The child opens no port, so its tools are reachable only through the
+    agent's policy pipeline. ``command`` and ``args`` are an argument
+    vector, never a shell string. The child's environment is PATH, HOME
+    and the variables named below -- not Heddle's whole environment.
+    """
+    command: str = Field(..., min_length=1, description="Program to run, resolved on PATH")
+    args: list[str] = Field(default_factory=list, description="Arguments, one per item (no shell)")
+    env_passthrough: list[str] = Field(
+        default_factory=list,
+        description="Environment variables copied to the child when set")
+    required_env: list[str] = Field(
+        default_factory=list,
+        description="Environment variables that must be set; the agent refuses to start "
+                    "without them. Also copied to the child.")
+
+
 class McpEndpoint(_StrictBase):
-    """Backs an exposed tool with a tool on an upstream MCP server."""
+    """Backs an exposed tool with a tool on an upstream MCP server.
+
+    Exactly one of ``uri`` (a server already listening) or ``upstream``
+    (a child process declared in ``mcp_upstreams``) must be set.
+    """
     tool_name: str = Field(..., description="Which exposed tool this endpoint backs")
-    uri: str = Field(..., description="Upstream MCP server URI (streamable HTTP)")
+    uri: str | None = Field(default=None, description="Upstream MCP server URI (streamable HTTP)")
+    upstream: str | None = Field(
+        default=None, description="Name of an mcp_upstreams entry (child process over stdio)")
     remote_tool: str | None = Field(
         default=None, description="Tool name on the upstream; defaults to tool_name")
     url_params: list[str] = Field(
@@ -166,6 +191,7 @@ class AgentSpec(_StrictBase):
     exposes: list[ExposedTool] = Field(default_factory=list)
     http_bridge: list[HttpEndpoint] = Field(default_factory=list)
     mcp_bridge: list[McpEndpoint] = Field(default_factory=list)
+    mcp_upstreams: dict[str, McpUpstream] = Field(default_factory=dict)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     triggers: list[TriggerConfig] = Field(default_factory=list)
     escalation_rules: list[EscalationRuleConfig] = Field(default_factory=list)

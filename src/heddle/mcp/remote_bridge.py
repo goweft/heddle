@@ -13,6 +13,13 @@ of that shape:
   the config names it.
 * Every call runs the same pipeline as every other Heddle tool: rate
   limit -> access mode -> escalation -> validation -> execute -> audit.
+
+An endpoint reaches its upstream one of two ways. ``uri`` connects to a
+server that is already listening; anything else that can reach that
+address gets the upstream's full tool set, so the filter above holds
+only for calls made through Heddle. ``upstream`` names an
+``mcp_upstreams`` entry that Heddle starts as a child process over
+stdio; it opens no port, so this agent is the only way to its tools.
 """
 
 from __future__ import annotations
@@ -22,7 +29,7 @@ import logging
 from typing import Any
 
 from heddle.config.schema import ExposedTool, McpEndpoint
-from heddle.mcp.client import RemoteMCPSession, get_session
+from heddle.mcp.client import RemoteMCPSession, get_session, get_upstream_session
 from heddle.mcp.pipeline import ToolPolicy, schema_for
 from heddle.security.netguard import UrlNotAllowed, check_public_url
 from heddle.security.validation import ValidationError
@@ -69,10 +76,17 @@ def build_mcp_handler(
     tool: ExposedTool, endpoint: McpEndpoint, agent_name: str,
     trust=None, audit=None, validator=None, rate_limiter=None, escalation=None,
     session: RemoteMCPSession | None = None,
+    upstreams: dict[str, Any] | None = None,
 ) -> Any:
     """Build the async handler for one MCP-bridged tool."""
     remote_tool = endpoint.remote_tool or tool.name
-    _session = session or get_session(agent_name, endpoint.uri)
+    if session is not None:
+        _session = session
+    elif endpoint.upstream:
+        _session = get_upstream_session(
+            agent_name, endpoint.upstream, (upstreams or {})[endpoint.upstream])
+    else:
+        _session = get_session(agent_name, endpoint.uri)
 
     policy = ToolPolicy(
         agent_name=agent_name, tool_name=tool.name,
@@ -127,9 +141,12 @@ def build_mcp_handler(
 
 
 def register_mcp_tool(mcp, tool, endpoint, agent_name, trust, audit,
-                      validator=None, rate_limiter=None, escalation=None) -> None:
+                      validator=None, rate_limiter=None, escalation=None,
+                      upstreams=None) -> None:
     handler = build_mcp_handler(tool, endpoint, agent_name, trust, audit,
-                                validator, rate_limiter, escalation)
+                                validator, rate_limiter, escalation,
+                                upstreams=upstreams)
     mcp.add_tool(handler)
     logger.info("Registered MCP-bridged tool: %s -> %s on %s",
-                tool.name, endpoint.remote_tool or tool.name, endpoint.uri)
+                tool.name, endpoint.remote_tool or tool.name,
+                endpoint.uri or f"stdio:{endpoint.upstream}")

@@ -12,3 +12,4 @@ docs/cas-concept.md
 src/heddle/cas/
 tests/test_contracts.py
 .coverage
+.playwright-mcp/

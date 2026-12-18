@@ -170,7 +170,8 @@ def build_mesh(agents_dir: Path | None = None, only: set[str] | None = None):
                 elif tool.name in mcp_map:
                     register_mcp_tool(unified, tool, mcp_map[tool.name], spec.name,
                                       trust, audit,
-                                      validator, rate_limiter, escalation)
+                                      validator, rate_limiter, escalation,
+                                      upstreams=spec.mcp_upstreams)
                 else:
                     _register_passthrough_tool(unified, tool, spec.name, audit)
 

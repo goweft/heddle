@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from typing import Any, Callable
 
 from heddle.security.audit import get_audit_logger
@@ -128,6 +129,53 @@ def get_session(agent_name: str, uri: str) -> RemoteMCPSession:
     key = (agent_name, uri)
     if key not in _sessions:
         _sessions[key] = RemoteMCPSession(uri)
+    return _sessions[key]
+
+
+# The child always gets these when set; everything else must be named.
+_BASE_CHILD_ENV = ("PATH", "HOME")
+
+
+def upstream_env(upstream: Any) -> dict[str, str]:
+    """Environment for an ``mcp_upstreams`` child process.
+
+    PATH, HOME, and the variables the config names. Raises ConfigError if
+    a ``required_env`` variable is unset or empty, so an upstream never
+    starts without a setting its operator declared essential.
+    """
+    from heddle.config.loader import ConfigError
+    missing = [name for name in upstream.required_env if not os.environ.get(name)]
+    if missing:
+        raise ConfigError(
+            f"mcp_upstreams: required environment variable(s) {missing} not set; "
+            f"refusing to start '{upstream.command}'")
+    names = [*_BASE_CHILD_ENV, *upstream.env_passthrough, *upstream.required_env]
+    return {name: os.environ[name] for name in names if name in os.environ}
+
+
+def _stdio_client_factory(upstream: Any) -> Callable[[str], Any]:
+    def factory(_label: str) -> Any:
+        from fastmcp import Client
+        from fastmcp.client.transports import StdioTransport
+        return Client(StdioTransport(
+            command=upstream.command, args=list(upstream.args),
+            env=upstream_env(upstream), keep_alive=False))
+    return factory
+
+
+def get_upstream_session(agent_name: str, name: str, upstream: Any) -> RemoteMCPSession:
+    """Return the shared stdio session for (agent, upstream name), creating it once.
+
+    The child process is started on first use and lives as long as the
+    session. It listens on no port: this session is the only way in.
+    Required environment is checked here, when the agent is built, not
+    on the first call.
+    """
+    label = f"stdio:{name}"
+    key = (agent_name, label)
+    if key not in _sessions:
+        upstream_env(upstream)
+        _sessions[key] = RemoteMCPSession(label, client_factory=_stdio_client_factory(upstream))
     return _sessions[key]
 
 
