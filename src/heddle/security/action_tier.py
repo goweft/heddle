@@ -9,6 +9,16 @@ Design rules (executor agent spec, agents/executor.yaml):
 - Deny beats allow: deny lists are checked before allowlists.
 - Transitive: a chain of actions takes the worst tier anywhere in it.
 - Symlinks resolve before jail checks.
+- Deny globs are greedy: matched case-insensitively and at any depth
+  (a pattern that names a file or directory catches it anywhere in the
+  jail). Over-matching a deny glob costs a human hold; under-matching
+  costs a leaked key.
+- git global options are refused before the subcommand is read: `-c`,
+  `-C`, `--exec-path`, `--git-dir`, `--work-tree`, ... can turn an
+  allowlisted read into arbitrary execution.
+- git arguments that name a file get the same jail and deny-glob checks as
+  read_file, and git options that read a file by path are refused:
+  otherwise `git diff /dev/null ~/.ssh/id_rsa` is an ungated read_file.
 
 Distinct from sandbox_policy.TierPolicy (numeric trust tiers = resource
 budgets per agent). This module classifies *actions*; that one budgets
@@ -58,14 +68,29 @@ def worst(*decisions: Decision) -> Decision:
 _GIT_NETWORK = {"push", "pull", "fetch", "remote", "clone", "submodule"}
 # Destructive history operations: not network, still forbidden.
 _GIT_DESTRUCTIVE = {"clean", "filter-branch", "reflog"}
+# Global options (those before the subcommand) that are known inert.
+# Every other pre-subcommand option is refused: `-c core.pager=CMD log`
+# and `--exec-path=DIR` turn an allowlisted read into arbitrary exec, and
+# `-C`/`--git-dir`/`--work-tree` repoint the jail. Unknown ⇒ BLACK.
+_GIT_SAFE_GLOBAL_OPTS = {"--no-pager", "--no-optional-locks",
+                         "--literal-pathspecs"}
+# Subcommand options that make git read a file by path. `--no-index` turns
+# diff into a reader for any file, denied ones included; the others pull a
+# file's text into a commit message or an error message. git accepts any
+# unambiguous abbreviation (`--fil=X`), so every prefix is refused too.
+_GIT_FILE_OPTS = ("--no-index", "--pathspec-from-file", "--file", "--template")
+# Subcommands whose plain arguments name refs, never files, as allowlisted.
+_GIT_REF_ARGS = {"branch", "checkout"}
 
 
 class ActionClassifier:
     """Classifies tool invocations against the executor policy.
 
-    Parameters mirror the ``tools:`` block of an agent YAML. Globs are
-    matched against paths relative to the jail root after symlink
-    resolution.
+    Parameters mirror the ``tools:`` block of an agent YAML. Deny globs
+    are matched against the path relative to the jail root after symlink
+    resolution — case-insensitively, and against every trailing
+    sub-path, so ``.git/**`` also catches ``submodule/.git/config`` and
+    ``*.pem`` catches ``SECRET.PEM``.
     """
 
     def __init__(
@@ -120,13 +145,28 @@ class ActionClassifier:
                 ActionTier.BLACK, tool, f"path escapes jail: {raw_path} -> {resolved}"
             )
         rel = os.path.relpath(resolved, self.jail_root)
+        pattern = self._deny_match(rel)
+        if pattern is not None:
+            return Decision(
+                ActionTier.BLACK, tool, f"path matches deny glob '{pattern}': {rel}"
+            )
+        return None
+
+    def _deny_match(self, rel: str) -> str | None:
+        """Return the first deny glob that matches ``rel``, or None.
+
+        Greedy on purpose. A pattern is tried against the full relative
+        path and every trailing sub-path (``a/b/c`` → ``a/b/c``,
+        ``b/c``, ``c``), all lower-cased, so ``.ssh/**`` matches a nested
+        ``.ssh/`` and ``*.pem`` matches ``.PEM``. Deny beats allow: there
+        is no allow-glob to override this.
+        """
+        parts = rel.replace(os.sep, "/").split("/")
+        candidates = ["/".join(parts[i:]).lower() for i in range(len(parts))]
         for pattern in self.deny_globs:
-            if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(
-                os.path.basename(rel), pattern
-            ):
-                return Decision(
-                    ActionTier.BLACK, tool, f"path matches deny glob '{pattern}': {rel}"
-                )
+            pat = pattern.lower()
+            if any(fnmatch.fnmatchcase(c, pat) for c in candidates):
+                return pattern
         return None
 
     # -- per-tool handlers --------------------------------------------
@@ -159,7 +199,20 @@ class ActionClassifier:
 
     def _classify_git(self, params: dict[str, Any]) -> Decision:
         argv = list(params.get("argv") or [])
-        sub = next((a for a in argv if not a.startswith("-")), None)
+        # Global options precede the subcommand. Only a short inert set is
+        # tolerated; anything else (-c, -C, --exec-path=..., --git-dir=...)
+        # can change what an allowlisted subcommand executes, so refuse it
+        # before even looking at the subcommand.
+        sub = None
+        for a in argv:
+            if not a.startswith("-"):
+                sub = a
+                break
+            if a not in _GIT_SAFE_GLOBAL_OPTS:
+                return Decision(
+                    ActionTier.BLACK, "git_ops",
+                    f"git global option '{a}' may alter execution: fail closed",
+                )
         if sub is None:
             return Decision(ActionTier.BLACK, "git_ops", "no subcommand: fail closed")
         if sub in _GIT_NETWORK:
@@ -168,8 +221,17 @@ class ActionClassifier:
             )
         if sub in _GIT_DESTRUCTIVE:
             return Decision(ActionTier.BLACK, "git_ops", f"git {sub} is destructive")
+        # diff/log/show take --output=<file>, which writes anywhere on the
+        # filesystem. A "read-only" op must not carry a write side channel.
+        if any(a == "--output" or a.startswith("--output=") for a in argv):
+            return Decision(
+                ActionTier.BLACK, "git_ops", "--output writes outside the jailed tools: fail closed"
+            )
         if sub == "reset" and "--hard" in argv:
             return Decision(ActionTier.BLACK, "git_ops", "git reset --hard discards work")
+        violation = self._git_file_check(sub, argv[argv.index(sub) + 1:])
+        if violation:
+            return violation
         for entry in self.git_allowlist:
             tokens = entry.split()
             if tokens[0] == sub and all(t in argv for t in tokens[1:]):
@@ -179,6 +241,52 @@ class ActionClassifier:
         return Decision(
             ActionTier.BLACK, "git_ops", f"git {sub} not on allowlist: fail closed"
         )
+
+    def _git_file_check(self, sub: str, args: list[str]) -> Decision | None:
+        """BLACK if a git argument reaches a file that read_file could not.
+
+        ``args`` is everything after the subcommand. Arguments that might be
+        paths go through _jail_check. A ref such as ``HEAD~1`` or
+        ``main..dev`` passes, because as a path it stays inside the jail.
+        ``REV:PATH`` has its PATH part checked as well. Commit and stash
+        messages are free text and are skipped.
+        """
+        def refuse(option: str) -> Decision:
+            return Decision(
+                ActionTier.BLACK, "git_ops",
+                f"git option '{option}' reads a file by path: fail closed",
+            )
+
+        only_paths = False  # after a bare "--"
+        rest = iter(args)
+        for a in rest:
+            if a == "--" and not only_paths:
+                only_paths = True
+            elif only_paths or not a.startswith("-") or a == "-":
+                if sub in _GIT_REF_ARGS and not only_paths:
+                    continue
+                for path in (a, a.partition(":")[2]):
+                    violation = self._jail_check("git_ops", path) if path else None
+                    if violation:
+                        return violation
+            elif a.startswith("--"):
+                name = a.partition("=")[0]
+                if any(option.startswith(name) for option in _GIT_FILE_OPTS):
+                    return refuse(a)
+                if a == "--message" and sub in ("commit", "stash"):
+                    next(rest, None)
+            elif sub == "commit":
+                # Short options cluster: -qF X is -q -F X, and -amMSG is -a -m MSG.
+                for i, letter in enumerate(a[1:], start=2):
+                    if letter in "Ft":
+                        return refuse(a)
+                    if letter == "m" and i == len(a):
+                        next(rest, None)  # the message is the next argument
+                    if letter in "mCcSu":
+                        break  # what follows in this argument is a value
+            elif a == "-m" and sub == "stash":
+                next(rest, None)
+        return None
 
     def _classify_shell(self, params: dict[str, Any]) -> Decision:
         argv = list(params.get("argv") or [])
