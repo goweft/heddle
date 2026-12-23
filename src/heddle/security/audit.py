@@ -65,12 +65,20 @@ class AuditLogger:
                 size = f.tell()
                 if size == 0:
                     return "GENESIS"
-                # Read last 4KB to find the final line
-                f.seek(max(0, size - 4096))
-                lines = f.read().decode("utf-8", errors="replace").strip().split("\n")
-                last_line = lines[-1].strip()
+                # Read back from the end, further each time, until the whole
+                # of the final line is in hand. An entry has no size limit: a
+                # write_file call logs the content that it writes.
+                window = 4096
+                while True:
+                    start = max(0, size - window)
+                    f.seek(start)
+                    tail = f.read(size - start).strip()
+                    if b"\n" in tail or start == 0:
+                        break
+                    window *= 4
+                last_line = tail.rsplit(b"\n", 1)[-1].strip()
                 if last_line:
-                    return hashlib.sha256(last_line.encode()).hexdigest()
+                    return hashlib.sha256(last_line).hexdigest()
         except Exception:
             pass
         return "GENESIS"
