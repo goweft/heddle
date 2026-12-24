@@ -19,6 +19,10 @@ Design rules (executor agent spec, agents/executor.yaml):
 - git arguments that name a file get the same jail and deny-glob checks as
   read_file, and git options that read a file by path are refused:
   otherwise `git diff /dev/null ~/.ssh/id_rsa` is an ungated read_file.
+- git commands that act on the whole tree (`git diff`, `git log -p`,
+  `git add .`) name no file to check. confine_git() rewrites them so git
+  itself leaves denied files out. Whoever executes a git action must run
+  the rewritten argv. Options that would defeat it are refused.
 
 Distinct from sandbox_policy.TierPolicy (numeric trust tiers = resource
 budgets per agent). This module classifies *actions*; that one budgets
@@ -32,6 +36,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any
@@ -72,8 +77,8 @@ _GIT_DESTRUCTIVE = {"clean", "filter-branch", "reflog"}
 # Every other pre-subcommand option is refused: `-c core.pager=CMD log`
 # and `--exec-path=DIR` turn an allowlisted read into arbitrary exec, and
 # `-C`/`--git-dir`/`--work-tree` repoint the jail. Unknown ⇒ BLACK.
-_GIT_SAFE_GLOBAL_OPTS = {"--no-pager", "--no-optional-locks",
-                         "--literal-pathspecs"}
+# `--literal-pathspecs` is out because it disables confine_git's excludes.
+_GIT_SAFE_GLOBAL_OPTS = {"--no-pager", "--no-optional-locks"}
 # Subcommand options that make git read a file by path. `--no-index` turns
 # diff into a reader for any file, denied ones included; the others pull a
 # file's text into a commit message or an error message. git accepts any
@@ -81,6 +86,35 @@ _GIT_SAFE_GLOBAL_OPTS = {"--no-pager", "--no-optional-locks",
 _GIT_FILE_OPTS = ("--no-index", "--pathspec-from-file", "--file", "--template")
 # Subcommands whose plain arguments name refs, never files, as allowlisted.
 _GIT_REF_ARGS = {"branch", "checkout"}
+# Options that print file contents where confine_git can't leave files out:
+# the subcommand takes no exclude patterns, or the option ignores them.
+# Per subcommand: long options (abbreviations count too), then short letters.
+_GIT_DIFF_ESCAPES = (("--full-diff",), "")
+_GIT_UNFILTERED = {
+    "status": (("--verbose",), "v"),
+    "commit": (("--verbose", "--patch", "--interactive"), "vp"),
+    "stash": (("--patch",), "p"),
+    "add": (("--patch", "--interactive", "--edit"), "pie"),
+    "diff": _GIT_DIFF_ESCAPES,
+    "log": _GIT_DIFF_ESCAPES,
+    "show": _GIT_DIFF_ESCAPES,
+}
+# Short options whose value can follow in the same argument (-mMSG, -uno).
+_GIT_SHORT_VALUES = {"status": "uM", "commit": "mCcSuFt", "stash": "m"}
+# `git stash show` and `git stash list` take any diff option, so only these
+# are let through. None of them prints file contents.
+_GIT_STASH_VIEW_OPTS = {"--stat", "--shortstat", "--numstat", "--summary",
+                        "--name-only", "--name-status", "--oneline"}
+# `git log` options that never print file contents. With only these, log runs
+# as given, because excludes would also drop commits from the history.
+_GIT_LOG_PLAIN_OPTS = {
+    "--oneline", "--stat", "--shortstat", "--numstat", "--summary",
+    "--name-only", "--name-status", "--graph", "--all", "--branches",
+    "--tags", "--decorate", "--no-decorate", "--abbrev-commit", "--format",
+    "--pretty", "--date", "--author", "--committer", "--grep", "--since",
+    "--until", "--after", "--before", "--max-count", "--skip", "--reverse",
+    "--merges", "--no-merges", "--first-parent", "--follow", "-n", "-i",
+}
 
 
 class ActionClassifier:
@@ -121,6 +155,80 @@ class ActionClassifier:
         if handler is None:
             return Decision(ActionTier.BLACK, tool, "unclassifiable tool: fail closed")
         return handler(params)
+
+    def confine_git(self, argv: list[str]) -> list[str]:
+        """Return ``argv`` changed so git leaves denied files out.
+
+        Run this on every git action that classify() lets through, and
+        execute the result. ``git diff``, ``git log -p`` and ``git add .``
+        name no file, so classify() alone can't stop them from printing or
+        staging a denied one.
+
+        When the jail is a subdirectory of the repository, files outside the
+        jail are left out too.
+
+        Whoever runs git must also remove the GIT_LITERAL_PATHSPECS,
+        GIT_GLOB_PATHSPECS, GIT_NOGLOB_PATHSPECS and GIT_ICASE_PATHSPECS
+        environment variables, and set stash.showPatch=false,
+        commit.verbose=false and diff.submodule=short. Otherwise the user's
+        git settings can undo this.
+        """
+        argv = list(argv)
+        at = next((i for i, a in enumerate(argv) if not a.startswith("-")), None)
+        if at is None:
+            return argv
+        sub, args = argv[at], argv[at + 1:]
+        if sub == "add":
+            # With only excludes, a bare `git add` would stage everything.
+            if not any(a == "--all" or a == "--update" or not a.startswith("-")
+                       or re.match(r"-[a-zA-Z]*[Au]", a) for a in args):
+                return argv
+            return argv + self._git_excludes()
+        if sub == "log" and all(
+            not a.startswith("-") or a == "--" or re.fullmatch(r"-n?\d+", a)
+            or a.partition("=")[0] in _GIT_LOG_PLAIN_OPTS for a in args
+        ):
+            return argv
+        if sub in ("diff", "log", "show"):
+            return argv + self._git_excludes()
+        return argv
+
+    def _git_excludes(self) -> list[str]:
+        """git patterns that exclude denied files and files outside the jail.
+
+        git matches these the way fnmatch does (``*`` crosses ``/``), so a
+        deny glob and the same glob after ``*/`` cover what _deny_match does.
+
+        git has no "only this folder" that can be added after the caller's
+        own paths, and --relative is ignored by combined diffs. So for a jail
+        at ``app/`` the rest is excluded letter by letter: ``[!a]*``,
+        ``a[!p]*``, ``ap[!p]*``, ``app[!/]*``, and the names ``a`` and ``ap``.
+        """
+        patterns = []
+        for glob in self.deny_globs:
+            glob = glob.replace("\\", "\\\\")  # git reads a backslash as an escape
+            patterns += [f":(exclude,icase){glob}", f":(exclude,icase)*/{glob}"]
+        prefix = os.fsencode(self._jail_in_repo())
+        for i in range(len(prefix)):
+            chars = [b"\\" + prefix[j:j + 1] for j in range(i + 1)]
+            before = b"".join(chars[:i])
+            patterns.append(":(top,exclude)" + os.fsdecode(before + b"[!" + chars[i] + b"]*"))
+            if i and prefix[i:i + 1] != b"/" and prefix[i - 1:i] != b"/":
+                patterns.append(":(top,exclude)" + os.fsdecode(before))
+        # The last option in argv may take the next argument as its value
+        # (`git diff --src-prefix`), so the first pattern is there twice.
+        return patterns[:1] + patterns
+
+    def _jail_in_repo(self) -> str:
+        """The jail relative to its repository, as ``app/``, or "" at the top."""
+        folder = self.jail_root
+        while not os.path.lexists(os.path.join(folder, ".git")):
+            parent = os.path.dirname(folder)
+            if parent == folder:
+                return ""  # not in a repository
+            folder = parent
+        rel = os.path.relpath(self.jail_root, folder)
+        return "" if rel == "." else rel + "/"
 
     # -- path jail ---------------------------------------------------
 
@@ -257,10 +365,22 @@ class ActionClassifier:
                 f"git option '{option}' reads a file by path: fail closed",
             )
 
+        def unfiltered(option: str) -> Decision:
+            return Decision(
+                ActionTier.BLACK, "git_ops",
+                f"git {sub} '{option}' can print denied files: fail closed",
+            )
+
+        long_opts, letters = _GIT_UNFILTERED.get(sub, ((), ""))
+        diff_like = sub in ("diff", "log", "show")
+        stash_view = sub == "stash" and args[:1] in (["show"], ["list"])
+
         only_paths = False  # after a bare "--"
         rest = iter(args)
         for a in rest:
             if a == "--" and not only_paths:
+                if stash_view:
+                    return unfiltered(a)  # turns the summary into a full diff
                 only_paths = True
             elif only_paths or not a.startswith("-") or a == "-":
                 if sub in _GIT_REF_ARGS and not only_paths:
@@ -273,8 +393,21 @@ class ActionClassifier:
                 name = a.partition("=")[0]
                 if any(option.startswith(name) for option in _GIT_FILE_OPTS):
                     return refuse(a)
+                if any(option.startswith(name) for option in long_opts):
+                    return unfiltered(a)
+                if diff_like and "--submodule".startswith(name) and a.endswith("=diff"):
+                    return unfiltered(a)  # excludes don't reach into submodules
+                if stash_view and (name not in _GIT_STASH_VIEW_OPTS
+                                   or (name, args[0]) == ("--oneline", "show")):
+                    return unfiltered(a)
                 if a == "--message" and sub in ("commit", "stash"):
                     next(rest, None)
+            elif stash_view or (diff_like and a == "-t"):
+                # -t prints the ids of folders, and `git diff ID ID` then shows
+                # a denied folder's files without the folder's name.
+                return unfiltered(a)
+            elif self._has_letter(sub, a, letters):
+                return unfiltered(a)
             elif sub == "commit":
                 # Short options cluster: -qF X is -q -F X, and -amMSG is -a -m MSG.
                 for i, letter in enumerate(a[1:], start=2):
@@ -287,6 +420,16 @@ class ActionClassifier:
             elif a == "-m" and sub == "stash":
                 next(rest, None)
         return None
+
+    @staticmethod
+    def _has_letter(sub: str, arg: str, letters: str) -> bool:
+        """True if a short-option cluster such as ``-qv`` has one of ``letters``."""
+        for letter in arg[1:]:
+            if letter in letters:
+                return True
+            if letter in _GIT_SHORT_VALUES.get(sub, ""):
+                return False
+        return False
 
     def _classify_shell(self, params: dict[str, Any]) -> Decision:
         argv = list(params.get("argv") or [])
